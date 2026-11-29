@@ -35,7 +35,7 @@ from src.schemas.cross_asset_context import CROSS_ASSET_GROUPS, CrossAssetItem
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_MARKETS = frozenset({"cn", "hk", "us", "jp", "kr", "tw"})
+SUPPORTED_MARKETS = frozenset({"cn", "hk", "us", "jp", "kr", "tw", "au"})
 
 # Stale thresholds in natural days, per contract (W1-plan):
 # - index/rates closing data: market trading day + 1 natural day
@@ -64,6 +64,7 @@ _YF_INDEX_SYMBOLS: Dict[str, Dict[str, Tuple[str, str]]] = {
     "jp": {"N225": ("^N225", "日经225")},
     "kr": {"KS11": ("^KS11", "KOSPI")},
     "tw": {"TWII": ("^TWII", "台湾加权指数")},
+    "au": {"AXJO": ("^AXJO", "S&P/ASX 200"), "AORD": ("^AORD", "All Ordinaries")},
 }
 
 # A-share indices need the akshare CN batch (deferred to a later PR); phase 1
@@ -214,7 +215,7 @@ class CrossAssetFetcher:
             try:
                 snapshot[group] = self._fetch_group(normalized, group, trade_date, deadline)
             except Exception as exc:  # defensive: group-level backstop
-                logger.warning("[CrossAssetFetcher] %s 组抓取异常: %s", group, exc)
+                logger.warning("[CrossAssetFetcher] %s group fetch error: %s", group, exc)
                 snapshot[group] = {
                     "_group": self._error_item(
                         name=group,

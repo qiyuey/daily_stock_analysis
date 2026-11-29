@@ -18,9 +18,15 @@ import time
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, List, Tuple, Callable, Union
 
-import litellm
 from json_repair import repair_json
-from litellm import Router
+
+from src.llm.transport import (
+    NativeConfigError,
+    create_litellm_compat_proxy,
+    create_router,
+    dispatch_completion,
+    get_transport_engine_label,
+)
 
 from src.agent.llm_adapter import (
     apply_thinking_extra_body_to_model_list,
@@ -83,7 +89,7 @@ from src.llm.provider_cache import (
 )
 from src.llm.response_content import strip_leading_think_wrapper
 from src.storage import persist_llm_usage
-from src.data.stock_mapping import STOCK_NAME_MAP
+from src.data.stock_mapping import STOCK_NAME_MAP, lookup_static_stock_name
 from src.report_language import (
     get_signal_level,
     get_no_data_text,
@@ -112,6 +118,8 @@ from src.market_phase_prompt import format_market_phase_prompt_section
 from src.market_structure_prompt import format_market_structure_prompt_section
 
 logger = logging.getLogger(__name__)
+litellm = create_litellm_compat_proxy()
+Router = create_router
 
 
 def _describe_llm_result_model(
@@ -122,9 +130,9 @@ def _describe_llm_result_model(
     """Describe the response identity; only a changed call route proves fallback."""
     actual_model = model_used or configured_model
     if route_model and route_model != configured_model:
-        return f"{actual_model}（配置模型 {configured_model}，已回退）"
+        return f"{actual_model} (configured: {configured_model}, fallback)"
     if actual_model != configured_model:
-        return f"{actual_model}（配置模型 {configured_model}）"
+        return f"{actual_model} (configured: {configured_model})"
     return actual_model
 
 
@@ -258,7 +266,7 @@ def _legacy_market_group(stock_code: Any) -> str:
     if not code or code.lower() == "unknown":
         return "unknown"
     market = detect_market(code)
-    return market if market in {"cn", "hk", "us"} else "unknown"
+    return market if market in {"cn", "hk", "us", "au"} else "unknown"
 
 
 def _legacy_audit_marker_specs(
@@ -825,6 +833,94 @@ def _infer_trend_direction(trend: Dict[str, Any]) -> str:
 def _filter_conflicting_trend_items(items: List[str], conflict_hints: Tuple[str, ...]) -> List[str]:
     """Drop reasons that directly conflict with the final trend direction."""
     return [item for item in items if not _contains_trend_hint(item, conflict_hints)]
+
+
+def _format_quant_factors_prompt_section(
+    qf: Any,
+    *,
+    english: bool = False,
+    trend: Any = None,
+) -> str:
+    """Format pre-computed quantitative multi-factor indicators and trend complements."""
+    has_qf = isinstance(qf, dict) and bool(qf.get("sufficient_data"))
+    trend_dict = trend if isinstance(trend, dict) else {}
+    has_trend_extras = any(
+        trend_dict.get(k) is not None for k in ("ma60", "volume_ratio_5d", "rsi_6", "rsi_12", "rsi_24")
+    )
+    if not has_qf and not has_trend_extras:
+        return ""
+
+    def _opt_from(mapping: Dict[str, Any], key: str, suffix: str = "", fmt: str = ".2f") -> str:
+        val = mapping.get(key)
+        if val is None or isinstance(val, bool):
+            return "N/A"
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return "N/A"
+        if not math.isfinite(num):
+            return "N/A"
+        return f"{format(num, fmt)}{suffix}"
+
+    title = "#### Quantitative Multi-Factor Indicators" if english else "#### 量化多因子指标（预计算）"
+    lines: List[str] = ["", title]
+
+    if has_qf:
+        trail_bool = bool(qf.get("atr_trailing_stop_breached"))
+        if english:
+            lines.extend(
+                [
+                    f"- bars_analyzed={qf.get('bars_analyzed', 'N/A')} | quant_regime={qf.get('quant_regime', 'N/A')} | quant_composite_score={qf.get('quant_composite_score', 'N/A')}/100",
+                    f"- BOLL(20,2): lower={_opt_from(qf, 'boll_lower')} / mid={_opt_from(qf, 'boll_mid')} / upper={_opt_from(qf, 'boll_upper')} | boll_pct_b={_opt_from(qf, 'boll_pct_b')} | boll_bandwidth_pct={_opt_from(qf, 'boll_bandwidth_pct', '%')} (prev_boll_bandwidth_pct={_opt_from(qf, 'prev_boll_bandwidth_pct', '%')}, boll_squeeze={bool(qf.get('boll_squeeze'))}, boll_squeeze_prior={bool(qf.get('boll_squeeze_prior'))}, boll_squeeze_breakout={bool(qf.get('boll_squeeze_breakout'))})",
+                    f"- Donchian: donchian_high_20={_opt_from(qf, 'donchian_high_20')} / donchian_low_20={_opt_from(qf, 'donchian_low_20')} | donchian_high_10={_opt_from(qf, 'donchian_high_10')} / donchian_low_10={_opt_from(qf, 'donchian_low_10')} | donchian_signal={qf.get('donchian_signal', 'inside')}",
+                    f"- ATR & Vol: atr_14={_opt_from(qf, 'atr_14')} (atr_pct={_opt_from(qf, 'atr_pct', '%')}) | atr_stop_loss_long={_opt_from(qf, 'atr_stop_loss_long')} | atr_trailing_stop_long={_opt_from(qf, 'atr_trailing_stop_long')} (atr_trailing_stop_breached={trail_bool}) | atr_take_profit_2r={_opt_from(qf, 'atr_take_profit_2r')} | hv_20_annualized_pct={_opt_from(qf, 'hv_20_annualized_pct', '%')} | vcp_contraction_ratio={_opt_from(qf, 'vcp_contraction_ratio')}",
+                    f"- KDJ & ADX: kdj_k={_opt_from(qf, 'kdj_k', fmt='.1f')} kdj_d={_opt_from(qf, 'kdj_d', fmt='.1f')} kdj_j={_opt_from(qf, 'kdj_j', fmt='.1f')} (kdj_status={qf.get('kdj_status', 'neutral')}) | adx_14={_opt_from(qf, 'adx_14', fmt='.1f')} (plus_di_14={_opt_from(qf, 'plus_di_14', fmt='.1f')}, minus_di_14={_opt_from(qf, 'minus_di_14', fmt='.1f')}, adx_regime={qf.get('adx_regime', 'unknown')}, adx_direction={qf.get('adx_direction', 'neutral')})",
+                    f"- Flow & Momentum: obv_trend={qf.get('obv_trend', 'flat')} (obv_divergence={qf.get('obv_divergence', 'none')}) | vwap_20={_opt_from(qf, 'vwap_20')} (vwap_bias_pct={_opt_from(qf, 'vwap_bias_pct', '%', '+.2f')}) | mfi_14={_opt_from(qf, 'mfi_14', fmt='.1f')} (mfi_status={qf.get('mfi_status', 'neutral')}) | roc_5_pct={_opt_from(qf, 'roc_5_pct', '%', '+.2f')} roc_20_pct={_opt_from(qf, 'roc_20_pct', '%', '+.2f')} roc_60_pct={_opt_from(qf, 'roc_60_pct', '%', '+.2f')} | max_drawdown_60_pct={_opt_from(qf, 'max_drawdown_60_pct', '%')} | dist_from_high_60_pct={_opt_from(qf, 'dist_from_high_60_pct', '%', '+.2f')} | sharpe_60={_opt_from(qf, 'sharpe_60')}",
+                ]
+            )
+        else:
+            trail_cn = "已跌破" if trail_bool else "未跌破"
+            lines.extend(
+                [
+                    f"- 有效K线(bars_analyzed): {qf.get('bars_analyzed', 'N/A')} | quant_regime={qf.get('quant_regime', 'N/A')} | quant_composite_score={qf.get('quant_composite_score', 'N/A')}/100",
+                    f"- BOLL(20,2): 下轨={_opt_from(qf, 'boll_lower')} / 中轨={_opt_from(qf, 'boll_mid')} / 上轨={_opt_from(qf, 'boll_upper')} | boll_pct_b={_opt_from(qf, 'boll_pct_b')} | boll_bandwidth_pct={_opt_from(qf, 'boll_bandwidth_pct', '%')} (prev_boll_bandwidth_pct={_opt_from(qf, 'prev_boll_bandwidth_pct', '%')}, boll_squeeze={bool(qf.get('boll_squeeze'))}, boll_squeeze_prior={bool(qf.get('boll_squeeze_prior'))}, boll_squeeze_breakout={bool(qf.get('boll_squeeze_breakout'))})",
+                    f"- Donchian通道: donchian_high_20={_opt_from(qf, 'donchian_high_20')} / donchian_low_20={_opt_from(qf, 'donchian_low_20')} | donchian_high_10={_opt_from(qf, 'donchian_high_10')} / donchian_low_10={_opt_from(qf, 'donchian_low_10')} | donchian_signal={qf.get('donchian_signal', 'inside')}",
+                    f"- ATR与波动收敛: atr_14={_opt_from(qf, 'atr_14')} (atr_pct={_opt_from(qf, 'atr_pct', '%')}) | atr_stop_loss_long={_opt_from(qf, 'atr_stop_loss_long')} | atr_trailing_stop_long={_opt_from(qf, 'atr_trailing_stop_long')} ({trail_cn}, atr_trailing_stop_breached={trail_bool}) | 2R目标={_opt_from(qf, 'atr_take_profit_2r')} | hv_20_annualized_pct={_opt_from(qf, 'hv_20_annualized_pct', '%')} | vcp_contraction_ratio={_opt_from(qf, 'vcp_contraction_ratio')}",
+                    f"- KDJ与ADX: kdj_k={_opt_from(qf, 'kdj_k', fmt='.1f')} kdj_d={_opt_from(qf, 'kdj_d', fmt='.1f')} kdj_j={_opt_from(qf, 'kdj_j', fmt='.1f')} (kdj_status={qf.get('kdj_status', 'neutral')}) | adx_14={_opt_from(qf, 'adx_14', fmt='.1f')} (plus_di_14={_opt_from(qf, 'plus_di_14', fmt='.1f')}, minus_di_14={_opt_from(qf, 'minus_di_14', fmt='.1f')}, adx_regime={qf.get('adx_regime', 'unknown')}, adx_direction={qf.get('adx_direction', 'neutral')})",
+                    f"- 量价与风控: obv_trend={qf.get('obv_trend', 'flat')} (obv_divergence={qf.get('obv_divergence', 'none')}) | vwap_20={_opt_from(qf, 'vwap_20')} (vwap_bias_pct={_opt_from(qf, 'vwap_bias_pct', '%', '+.2f')}) | mfi_14={_opt_from(qf, 'mfi_14', fmt='.1f')} (mfi_status={qf.get('mfi_status', 'neutral')}) | roc_5_pct={_opt_from(qf, 'roc_5_pct', '%', '+.2f')} roc_20_pct={_opt_from(qf, 'roc_20_pct', '%', '+.2f')} roc_60_pct={_opt_from(qf, 'roc_60_pct', '%', '+.2f')} | max_drawdown_60_pct={_opt_from(qf, 'max_drawdown_60_pct', '%')} | dist_from_high_60_pct={_opt_from(qf, 'dist_from_high_60_pct', '%', '+.2f')} | sharpe_60={_opt_from(qf, 'sharpe_60')}",
+                ]
+            )
+
+    if has_trend_extras:
+        bars_analyzed = qf.get("bars_analyzed") if isinstance(qf, dict) else None
+        raw_ma60 = trend_dict.get("ma60")
+        if (
+            bars_analyzed is not None
+            and isinstance(bars_analyzed, (int, float))
+            and not isinstance(bars_analyzed, bool)
+            and int(bars_analyzed) < 60
+        ) or not raw_ma60:
+            ma60_str = "N/A"
+        else:
+            ma60_str = _opt_from(trend_dict, "ma60")
+        vr5_str = _opt_from(trend_dict, "volume_ratio_5d")
+        rsi6_str = _opt_from(trend_dict, "rsi_6")
+        rsi12_str = _opt_from(trend_dict, "rsi_12")
+        rsi24_str = _opt_from(trend_dict, "rsi_24")
+        rsi_status = trend_dict.get("rsi_status", "neutral")
+        if english:
+            lines.append(
+                f"- Trend Complements: MA60={ma60_str} | volume_ratio_5d={vr5_str} | "
+                f"RSI(6/12/24)={rsi6_str} / {rsi12_str} / {rsi24_str} (rsi_status={rsi_status})"
+            )
+        else:
+            lines.append(
+                f"- 趋势补充指标: MA60={ma60_str} | 五日量比(volume_ratio_5d)={vr5_str} | "
+                f"RSI(6/12/24)={rsi6_str} / {rsi12_str} / {rsi24_str} (rsi_status={rsi_status})"
+            )
+
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _sanitize_trend_analysis_for_prompt(
@@ -1958,8 +2054,9 @@ def get_stock_name_multi_source(
             return context['realtime']['name']
 
     # 2. 从静态映射表获取
-    if stock_code in STOCK_NAME_MAP:
-        return STOCK_NAME_MAP[stock_code]
+    static_name = lookup_static_stock_name(stock_code, STOCK_NAME_MAP)
+    if static_name:
+        return static_name
 
     # 3. 从数据源获取
     if data_manager is None:
@@ -1967,7 +2064,7 @@ def get_stock_name_multi_source(
             from data_provider.base import DataFetcherManager
             data_manager = DataFetcherManager()
         except Exception as e:
-            logger.debug(f"无法初始化 DataFetcherManager: {e}")
+            logger.debug(f"Failed to initialize DataFetcherManager: {e}")
 
     if data_manager:
         try:
@@ -1977,7 +2074,7 @@ def get_stock_name_multi_source(
                 STOCK_NAME_MAP[stock_code] = name
                 return name
         except Exception as e:
-            logger.debug(f"从数据源获取股票名称失败: {e}")
+            logger.debug(f"Failed to fetch stock name from data source: {e}")
 
     # 4. 返回默认名称
     return f'股票{stock_code}'
@@ -3092,15 +3189,24 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     return
             prepared_router_model_list = apply_thinking_extra_body_to_model_list(router_model_list)
             try:
-                self._router = Router(
-                    model_list=prepared_router_model_list,
+                self._router = create_router(
+                    prepared_router_model_list,
                     routing_strategy="simple-shuffle",
                     num_retries=2,
+                    router_factory=Router if Router is not create_router else None,
+                    config=config,
                 )
             except TypeError:
                 logger.debug("Analyzer LLM: Router constructor signature not compatible; fallback to direct mode")
                 self._router = None
                 self._router_has_merged_extra_body = False
+            except NativeConfigError as exc:
+                logger.error("Analyzer LLM: native transport rejected channel/YAML router config: %s", exc)
+                self._router = None
+                self._router_has_merged_extra_body = False
+                self._transport_config_error = exc
+                self._litellm_available = False
+                return
             else:
                 self._router_has_merged_extra_body = True
                 unique_models = list(dict.fromkeys(
@@ -3140,15 +3246,24 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             prepared_legacy_model_list = apply_thinking_extra_body_to_model_list(legacy_model_list)
             self._legacy_router_model_list = prepared_legacy_model_list
             try:
-                self._router = Router(
-                    model_list=prepared_legacy_model_list,
+                self._router = create_router(
+                    prepared_legacy_model_list,
                     routing_strategy="simple-shuffle",
                     num_retries=2,
+                    router_factory=Router if Router is not create_router else None,
+                    config=config,
                 )
             except TypeError:
                 logger.debug("Analyzer LLM: Legacy Router constructor signature not compatible; using legacy model_list fallback")
                 self._router = None
                 self._router_has_merged_extra_body = False
+            except NativeConfigError as exc:
+                logger.error("Analyzer LLM: native transport rejected legacy router config: %s", exc)
+                self._router = None
+                self._router_has_merged_extra_body = False
+                self._transport_config_error = exc
+                self._litellm_available = False
+                return
             else:
                 self._router_has_merged_extra_body = True
                 logger.info(
@@ -3386,21 +3501,23 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 hermes_kwargs["extra_body"] = merged_hermes_extra
             with open_hermes_no_proxy_client(api_key=api_key, base_url=base_url, timeout=timeout) as client:
                 hermes_kwargs["client"] = client
-                return litellm.completion(**hermes_kwargs)
+                return dispatch_completion(compat_proxy=litellm, config=config, **hermes_kwargs)
 
+        if getattr(self, "_transport_config_error", None) is not None and self._router is None:
+            raise self._transport_config_error
         wire_models = resolve_fallback_litellm_wire_models(model, config.llm_model_list)
         register_fallback_model_pricing(wire_models)
         effective_kwargs = dict(call_kwargs)
         if use_channel_router and self._router and model in router_model_names:
-            return self._router.completion(**effective_kwargs)
+            return dispatch_completion(router=self._router, config=config, **effective_kwargs)
         if self._router and model == config.litellm_model and not use_channel_router:
-            return self._router.completion(**effective_kwargs)
+            return dispatch_completion(router=self._router, config=config, **effective_kwargs)
 
         keys = get_api_keys_for_model(model, config)
         if keys:
             effective_kwargs["api_key"] = keys[0]
         effective_kwargs.update(extra_litellm_params(model, config))
-        return litellm.completion(**effective_kwargs)
+        return dispatch_completion(compat_proxy=litellm, config=config, **effective_kwargs)
 
     def _normalize_usage(
         self,
@@ -3758,6 +3875,13 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 f"{model} stream interrupted: {exc}",
                 partial_received=chars_received > 0,
             ) from exc
+        finally:
+            close_fn = getattr(stream_response, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
         response_text = strip_leading_think_wrapper("".join(chunks))
         if not response_text:
@@ -3840,6 +3964,16 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 ) from fallback_exc
             try:
                 raise_if_stock_cancelled()
+                # P1-7a: When local CLI generation fails and falls back to HTTP, clear the
+                # CLI-seeded transport label so the actual HTTP engine (native/litellm) is recorded.
+                fallback_audit_context = audit_context
+                if (
+                    isinstance(audit_context, dict)
+                    and fallback_backend_id == LITELLM_BACKEND_ID
+                    and str(audit_context.get("transport") or "").strip() in LOCAL_CLI_GENERATION_BACKEND_IDS
+                ):
+                    fallback_audit_context = dict(audit_context)
+                    fallback_audit_context["transport"] = "litellm"
                 result = fallback_backend.generate(
                     prompt,
                     generation_config,
@@ -3847,7 +3981,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     stream=stream,
                     stream_progress_callback=stream_progress_callback,
                     response_validator=response_validator,
-                    audit_context=audit_context,
+                    audit_context=fallback_audit_context,
                 )
             except _AllModelsFailedError:
                 raise
@@ -3976,6 +4110,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 def _attach_usage_audit(
                     usage: Dict[str, Any],
                     messages: List[Dict[str, Any]],
+                    *,
+                    transport_engine: Optional[str] = None,
                 ) -> Dict[str, Any]:
                     if audit_context is None:
                         return filter_prompt_cache_telemetry(
@@ -3986,9 +4122,16 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     effective_audit_context["provider"] = (
                         usage.get("provider") or usage_provider
                     )
-                    effective_audit_context["transport"] = (
-                        effective_audit_context.get("transport") or "litellm"
-                    )
+                    seeded_transport = str(effective_audit_context.get("transport") or "").strip()
+                    if seeded_transport and seeded_transport not in {"litellm", "native"}:
+                        effective_audit_context["transport"] = seeded_transport
+                    else:
+                        effective_audit_context["transport"] = (
+                            transport_engine
+                            or get_transport_engine_label(config=config)
+                            or seeded_transport
+                            or "litellm"
+                        )
                     return filter_prompt_cache_telemetry(
                         attach_legacy_message_stability_audit(
                             usage,
@@ -4053,6 +4196,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 
                 _stream_text: Optional[str] = None
                 _stream_usage: Dict[str, Any] = {}
+                _stream_transport_engine: Optional[str] = None
 
                 if model_stream:
                     try:
@@ -4069,6 +4213,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                             model_list=recovery_model_list,
                             cache_recovery=False,
                             logger=logger,
+                        )
+                        _stream_transport_engine = get_transport_engine_label(
+                            stream_response,
+                            config=config,
                         )
                         _stream_text, _stream_usage = self._consume_litellm_stream(
                             stream_response,
@@ -4108,7 +4256,11 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         last_provider = _stream_usage["provider"]
                     if usage_provider:
                         _stream_usage.setdefault("provider", usage_provider)
-                    _stream_usage = _attach_usage_audit(_stream_usage, call_kwargs["messages"])
+                    _stream_usage = _attach_usage_audit(
+                        _stream_usage,
+                        call_kwargs["messages"],
+                        transport_engine=_stream_transport_engine,
+                    )
                     if usage_provider:
                         _stream_usage.setdefault("provider", usage_provider)
                     _stream_usage["route_model"] = model
@@ -4154,7 +4306,11 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     if response_provider or usage_provider:
                         usage["provider"] = response_provider or usage_provider
                     if audit_context is not None:
-                        usage = _attach_usage_audit(usage, call_kwargs["messages"])
+                        usage = _attach_usage_audit(
+                            usage,
+                            call_kwargs["messages"],
+                            transport_engine=get_transport_engine_label(response, config=config),
+                        )
                     if response_model:
                         usage.setdefault("response_model", response_model)
                     if response_provider or usage_provider:
@@ -4344,19 +4500,22 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         # 请求前增加延时（防止连续请求触发限流）
         request_delay = config.gemini_request_delay
         if request_delay > 0:
-            logger.debug(f"[LLM] 请求前等待 {request_delay:.1f} 秒...")
+            logger.debug(f"[LLM] Waiting {request_delay:.1f}s before request...")
             _emit_progress(65, f"{code}：LLM 请求前等待 {request_delay:.1f} 秒")
             time.sleep(request_delay)
         
         # 优先从上下文获取股票名称（由 main.py 传入）
-        name = context.get('stock_name')
-        if not name or name.startswith('股票'):
+        raw_name = context.get('stock_name')
+        resolved_name = raw_name if raw_name and not raw_name.startswith('股票') else None
+        if not resolved_name:
             # 备选：从 realtime 中获取
             if 'realtime' in context and context['realtime'].get('name'):
-                name = context['realtime']['name']
+                resolved_name = context['realtime']['name']
             else:
                 # 最后从映射表获取
-                name = STOCK_NAME_MAP.get(code, f'股票{code}')
+                resolved_name = lookup_static_stock_name(code, STOCK_NAME_MAP)
+        name = resolved_name or f'股票{code}'
+        log_name = resolved_name or code
 
         backend_error = self.get_generation_backend_config_error()
         if backend_error is not None and not self._can_use_generation_fallback(backend_error):
@@ -4410,6 +4569,33 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 
         # 如果模型不可用，返回默认结果
         if not self.is_available():
+            transport_cfg_err = getattr(self, "_transport_config_error", None)
+            if transport_cfg_err is not None:
+                err_detail = str(transport_cfg_err)
+                return AnalysisResult(
+                    code=code,
+                    name=name,
+                    sentiment_score=50,
+                    trend_prediction=localize_trend_prediction('震荡', report_language),
+                    operation_advice=localize_operation_advice('持有', report_language),
+                    confidence_level=localize_confidence_level('低', report_language),
+                    analysis_summary=_localized_text(
+                        report_language,
+                        en=f'AI analysis is unavailable due to native transport configuration error: {err_detail}',
+                        zh=f'AI 分析不可用（原生传输配置错误：{err_detail}）',
+                        ko=f'네이티브 전송 설정 오류로 AI 분석을 사용할 수 없습니다: {err_detail}',
+                    ),
+                    risk_warning=_localized_text(
+                        report_language,
+                        en='Check LLM_TRANSPORT_MODE, model provider prefix, and channel base URL configuration.',
+                        zh='请检查 LLM_TRANSPORT_MODE、模型提供商前缀及渠道 Base URL 配置。',
+                        ko='LLM_TRANSPORT_MODE, 모델 제공자 접두사 및 채널 Base URL 설정을 확인하세요.',
+                    ),
+                    success=False,
+                    error_message=err_detail,
+                    model_used=None,
+                    report_language=report_language,
+                )
             return AnalysisResult(
                 code=code,
                 name=name,
@@ -4476,19 +4662,19 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             if backend_id in LOCAL_CLI_GENERATION_BACKEND_IDS:
                 model_name = backend_id
                 legacy_audit_context["transport"] = backend_id
-            logger.info(f"========== AI 分析 {name}({code}) ==========")
-            logger.info(f"[LLM配置] 模型: {model_name}")
-            logger.info(f"[LLM配置] Prompt 长度: {len(prompt)} 字符")
-            logger.info(f"[LLM配置] 是否包含新闻: {'是' if news_context else '否'}")
+            logger.info(f"========== AI Analysis {log_name}({code}) ==========")
+            logger.info(f"[LLM Config] Model: {model_name}")
+            logger.info(f"[LLM Config] Prompt length: {len(prompt)} chars")
+            logger.info(f"[LLM Config] Includes news: {'Yes' if news_context else 'No'}")
 
             # 本地 CLI backend 是进程执行能力，不记录完整 prompt。
             if backend_id in LOCAL_CLI_GENERATION_BACKEND_IDS:
                 prompt_preview = redact_diagnostic_text(prompt, limit=500)
             else:
                 prompt_preview = prompt[:500] + "..." if len(prompt) > 500 else prompt
-            logger.info(f"[LLM Prompt 预览]\n{prompt_preview}")
+            logger.info(f"[LLM Prompt Preview]\n{prompt_preview}")
             if backend_id not in LOCAL_CLI_GENERATION_BACKEND_IDS:
-                logger.debug(f"=== 完整 Prompt ({len(prompt)}字符) ===\n{prompt}\n=== End Prompt ===")
+                logger.debug(f"=== Full Prompt ({len(prompt)} chars) ===\n{prompt}\n=== End Prompt ===")
 
             # 设置生成配置
             generation_config = {
@@ -4496,7 +4682,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 "max_output_tokens": 8192,
             }
 
-            logger.info(f"[LLM调用] 开始调用 {model_name}...")
+            logger.info(f"[LLM Call] Calling {model_name}...")
             _emit_progress(68, f"{name}：LLM 已接收请求，等待响应")
 
             # 使用 litellm 调用（支持完整性校验重试）
@@ -4520,7 +4706,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     if exc.last_response_text is not None:
                         logger.warning(
                             "[LLM JSON] %s(%s): all models returned invalid JSON, using text fallback",
-                            name,
+                            log_name,
                             code,
                         )
                         response_text = exc.last_response_text
@@ -4531,18 +4717,22 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 elapsed = time.time() - start_time
 
                 # 记录响应信息
+                result_model = _describe_llm_result_model(
+                    model_name, model_used, llm_usage.get("route_model")
+                )
                 logger.info(
-                    f"[LLM返回] {_describe_llm_result_model(model_name, model_used, llm_usage.get('route_model'))} 响应成功, "
-                    f"耗时 {elapsed:.2f}s, 响应长度 {len(response_text)} 字符"
+                    f"[LLM Response] {result_model} succeeded, "
+                    f"elapsed {elapsed:.2f}s, length {len(response_text)} chars"
                 )
                 if backend_id in LOCAL_CLI_GENERATION_BACKEND_IDS:
                     response_preview = redact_diagnostic_text(response_text, limit=300)
                 else:
                     response_preview = response_text[:300] + "..." if len(response_text) > 300 else response_text
-                logger.info(f"[LLM返回 预览]\n{response_preview}")
+                logger.info(f"[LLM Response Preview]\n{response_preview}")
                 if backend_id not in LOCAL_CLI_GENERATION_BACKEND_IDS:
                     logger.debug(
-                        f"=== {model_used or model_name} 完整响应 ({len(response_text)}字符) ===\n{response_text}\n=== End Response ==="
+                        f"=== {model_used or model_name} Full Response ({len(response_text)} chars) ===\n"
+                        f"{response_text}\n=== End Response ==="
                     )
                 # Keep parser/retry progress monotonic so task progress/message never "goes backward".
                 parse_progress = min(99, 93 + retry_count * 2)
@@ -4576,7 +4766,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                     )
                     retry_count += 1
                     logger.info(
-                        "[LLM完整性] 必填字段缺失 %s，第 %d 次补全重试",
+                        "[LLM Integrity] Missing required fields %s, completion retry #%d",
                         missing_fields,
                         retry_count,
                     )
@@ -4588,7 +4778,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 else:
                     self._apply_placeholder_fill(result, missing_fields)
                     logger.warning(
-                        "[LLM完整性] 必填字段缺失 %s，已占位补全，不阻塞流程",
+                        "[LLM Integrity] Missing required fields %s, filled with placeholders (non-blocking)",
                         missing_fields,
                     )
                     break
@@ -4596,13 +4786,16 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             if should_persist_usage_telemetry(llm_usage):
                 persist_llm_usage(llm_usage, model_used, call_type="analysis", stock_code=code)
 
-            logger.info(f"[LLM解析] {name}({code}) 分析完成: {result.trend_prediction}, 评分 {result.sentiment_score}")
+            logger.info(
+                f"[LLM Parse] {log_name}({code}) analysis done: "
+                f"{result.trend_prediction}, score {result.sentiment_score}"
+            )
 
             return result
             
         except Exception as e:
             safe_error = self._sanitize_hermes_exception_text(e)
-            logger.error("AI 分析 %s(%s) 失败: %s", name, code, safe_error)
+            logger.error("AI analysis %s(%s) failed: %s", log_name, code, safe_error)
             return AnalysisResult(
                 code=code,
                 name=name,
@@ -4656,7 +4849,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         # 优先使用上下文中的股票名称（从 realtime_quote 获取）
         stock_name = context.get('stock_name', name)
         if not stock_name or stock_name == f'股票{code}':
-            stock_name = STOCK_NAME_MAP.get(code, f'股票{code}')
+            stock_name = lookup_static_stock_name(code, STOCK_NAME_MAP) or f'股票{code}'
             
         if english and stock_name == f'股票{code}':
             stock_name = f'Stock {code}'
@@ -4679,6 +4872,12 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             volume_label = "实时成交量" if realtime_overlay_quote else "成交量"
             amount_label = "实时成交额" if realtime_overlay_quote else "成交额"
             open_label, high_label, low_label = "开盘价", "最高价", "最低价"
+        quote_metadata = context.get('realtime') or {}
+        quote_currency = str(quote_metadata.get('currency') or '').strip()
+        if quote_currency:
+            price_unit = f" {quote_currency}"
+        elif detect_market(code) == 'au':
+            price_unit = ""  # Missing quote currency is not a CNY/yuan quote.
         quote_rows = [
             f"| {close_price_label} | {today.get('close', 'N/A')}{price_unit} |",
         ]
@@ -4796,7 +4995,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 ### Realtime Quote Details
 | Indicator | Value | Interpretation |
 |------|------|------|
-| Current Price | {rt.get('price', 'N/A')} | |
+| Quote Currency | {rt.get('currency', 'N/A')} | Provider metadata |
+| Instrument Type | {rt.get('quote_type', 'N/A')} | Provider metadata; do not infer from symbol |
+| Current Price | {rt.get('price', 'N/A')}{price_unit} | |
 | **Volume Ratio** | **{rt.get('volume_ratio', 'N/A')}** | {rt.get('volume_ratio_desc', '')} |
 | **Turnover Rate** | **{rt.get('turnover_rate', 'N/A')}%** | |
 | PE (TTM/dynamic) | {rt.get('pe_ratio', 'N/A')} | |
@@ -4811,7 +5012,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 ### 实时行情增强数据
 | 指标 | 数值 | 解读 |
 |------|------|------|
-| 当前价格 | {rt.get('price', 'N/A')} 元 | |
+| 报价币种 | {rt.get('currency', 'N/A')} | 数据源元数据 |
+| 证券类型 | {rt.get('quote_type', 'N/A')} | 数据源元数据，不按代码猜测 |
+| 当前价格 | {rt.get('price', 'N/A')}{price_unit} | |
 | **量比** | **{rt.get('volume_ratio', 'N/A')}** | {rt.get('volume_ratio_desc', '')} |
 | **换手率** | **{rt.get('turnover_rate', 'N/A')}%** | |
 | 市盈率(动态) | {rt.get('pe_ratio', 'N/A')} | |
@@ -4856,6 +5059,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | Indicator | Value | Note |
 |------|------|------|
 | Latest Report Period | {report_date} | From structured financial report fields |
+| Financial Statement Currency | {financial_report.get('currency') or 'N/A'} | Applies to revenue, profit and operating cash flow; do not relabel as quote currency |
+| Dividend Currency | {dividend_metrics.get('currency') or 'N/A'} | Separate from financial statement currency |
 | Revenue | {financial_report.get('revenue', 'N/A')} | |
 | Net Profit Attributable to Parent | {financial_report.get('net_profit_parent', 'N/A')} | |
 | Operating Cash Flow | {financial_report.get('operating_cash_flow', 'N/A')} | |
@@ -4872,6 +5077,8 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 指标 | 数值 | 说明 |
 |------|------|------|
 | 最近报告期 | {report_date} | 来自结构化财报字段 |
+| 财报币种 | {financial_report.get('currency') or 'N/A'} | 营收、利润、现金流币种；不可随报价币种重标 |
+| 分红币种 | {dividend_metrics.get('currency') or 'N/A'} | 与财报币种分别保留 |
 | 营业收入 | {financial_report.get('revenue', 'N/A')} | |
 | 归母净利润 | {financial_report.get('net_profit_parent', 'N/A')} | |
 | 经营现金流 | {financial_report.get('operating_cash_flow', 'N/A')} | |
@@ -5162,6 +5369,13 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 **一致性约束**：
 {chr(10).join('- ' + note for note in consistency_notes)}
 """
+            quant_section = _format_quant_factors_prompt_section(
+                trend.get('quant_factors'),
+                english=english,
+                trend=trend,
+            )
+            if quant_section:
+                prompt += quant_section
         
         # 添加昨日对比数据
         if 'yesterday' in context:
@@ -5772,7 +5986,10 @@ Output the complete Decision Dashboard in JSON format."""
                 _json_str, data = self._extract_analysis_json_object(response_text)
                 self._validate_analysis_minimal_contract(data)
             except Exception as exc:
-                logger.warning("无法从响应中提取唯一有效 JSON，标记为解析失败: %s", exc)
+                logger.warning(
+                    "Could not extract unique valid JSON from response, marking parse failed: %s",
+                    exc,
+                )
                 return self._parse_text_response(response_text, code, name)
 
             # 提取 dashboard 数据
@@ -5854,7 +6071,7 @@ Output the complete Decision Dashboard in JSON format."""
             )
                 
         except json.JSONDecodeError as e:
-            logger.warning(f"JSON 解析失败: {e}，标记为解析失败")
+            logger.warning(f"JSON parse failed: {e}, marking parse failed")
             return self._parse_text_response(response_text, code, name)
     
     def _fix_json_string(self, json_str: str) -> str:
@@ -6007,7 +6224,7 @@ Output the complete Decision Dashboard in JSON format."""
         
         for i, context in enumerate(contexts):
             if i > 0:
-                logger.debug(f"等待 {delay_between} 秒后继续...")
+                logger.debug(f"Waiting {delay_between}s before continuing...")
                 time.sleep(delay_between)
             
             result = self.analyze(context)

@@ -4,13 +4,15 @@ Regression tests for provider-side A-share stock code conversion.
 """
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
 
 from data_provider.base import DataFetcherManager, normalize_stock_code
-from data_provider.baostock_fetcher import BAOSTOCK_SESSION_LOCK, BaostockFetcher
+from data_provider.baostock_fetcher import BaostockFetcher
 from data_provider.pytdx_fetcher import PytdxFetcher
 from data_provider.tushare_fetcher import TushareFetcher
 from src.services.screening import daily
@@ -77,25 +79,49 @@ class TestBaostockAShareCodeConversion(unittest.TestCase):
 
 
     def test_analysis_and_screening_hold_same_sdk_session_lock(self) -> None:
-        def sdk_call():
-            self.assertTrue(BAOSTOCK_SESSION_LOCK.locked())
+        analysis_entered, release_analysis, screening_started = Event(), Event(), Event()
+        sdk_events = []
+
+        def login():
+            sdk_events.append("login")
+            return SimpleNamespace(error_code="0")
+
+        def logout():
+            sdk_events.append("logout")
             return SimpleNamespace(error_code="0")
 
         def query(*args, **kwargs):
-            result = sdk_call()
+            sdk_events.append("query")
             rows = iter([True, False])
-            result.next = lambda: next(rows)
-            result.get_row_data = lambda: ["2026-05-22", "1", "1", "1", "1", "1", "1"]
-            return result
+            return SimpleNamespace(
+                error_code="0",
+                next=lambda: next(rows),
+                get_row_data=lambda: ["2026-05-22", "1", "1", "1", "1", "1", "1"],
+            )
 
-        sdk = SimpleNamespace(login=sdk_call, logout=sdk_call, query_history_k_data_plus=query)
-        fetcher = BaostockFetcher()
-        with patch.dict("sys.modules", {"baostock": sdk}):
+        def run_analysis():
             with fetcher._baostock_session():
-                self.assertTrue(BAOSTOCK_SESSION_LOCK.locked())
-            with patch.object(daily, "_BAOSTOCK_OUTAGE_ERROR", None):
-                self.assertFalse(daily._fetch_daily_baostock("600519", lookback_days=30).empty)
-        self.assertFalse(BAOSTOCK_SESSION_LOCK.locked())
+                analysis_entered.set()
+                self.assertTrue(release_analysis.wait(3))
+
+        def run_screening():
+            screening_started.set()
+            return daily._fetch_daily_baostock("600519", lookback_days=30)
+
+        sdk = SimpleNamespace(login=login, logout=logout, query_history_k_data_plus=query)
+        fetcher = BaostockFetcher()
+        with patch.dict("sys.modules", {"baostock": sdk}), ThreadPoolExecutor(max_workers=2) as pool:
+            analysis = pool.submit(run_analysis)
+            try:
+                self.assertTrue(analysis_entered.wait(2))
+                screening = pool.submit(run_screening)
+                self.assertTrue(screening_started.wait(2))
+                self.assertFalse(screening.done())
+            finally:
+                release_analysis.set()
+            analysis.result(timeout=2)
+            self.assertFalse(screening.result(timeout=2).empty)
+        self.assertEqual(sdk_events, ["login", "logout", "login", "query", "logout"])
 
 
 class TestPytdxAShareCodeConversion(unittest.TestCase):

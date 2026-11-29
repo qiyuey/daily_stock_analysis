@@ -58,6 +58,7 @@ _MARKET_LABELS = {
     "jp": "日股",
     "kr": "韩股",
     "tw": "台股",
+    "au": "澳股",
 }
 _VALID_MARKETS = frozenset(_MARKET_LABELS)
 
@@ -427,7 +428,7 @@ class CrossAssetContextService:
             return context
         except Exception as exc:
             logger.warning(
-                "跨资产上下文组装失败，降级为 unknown 最小上下文: %s",
+                "Cross-asset context assembly failed, falling back to minimal unknown context: %s",
                 exc,
                 exc_info=True,
             )

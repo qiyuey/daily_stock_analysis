@@ -918,7 +918,7 @@ class AgentExecutor:
                 "Agent pre-fetched input: fields=%s chars=%d",
                 [key for key in ("realtime_quote", "chip_distribution", "fundamental_context",
                                  "trend_result", "news_context") if context.get(key)],
-                sum(len(part) for part in parts),
+                len("".join(parts)),
             )
 
         parts.append("\n请使用可用工具获取缺失的数据（如历史K线、新闻等），然后以决策仪表盘 JSON 格式输出分析结果。")

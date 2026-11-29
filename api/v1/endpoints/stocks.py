@@ -31,6 +31,7 @@ from api.v1.schemas.stocks import (
 from api.v1.schemas.history import WatchlistRequest, WatchlistResponse
 from api.v1.schemas.common import ErrorResponse
 from data_provider.us_index_mapping import normalize_us_hyphen_symbol
+from src.services.market_symbol_utils import is_suffix_market_symbol
 from src.services.image_stock_extractor import (
     ALLOWED_MIME,
     MAX_SIZE_BYTES,
@@ -84,13 +85,18 @@ def _validate_stock_code(code: str, *, allow_watchlist_aliases: bool = False) ->
         )
     if _STOCK_CODE_RE.fullmatch(stripped):
         return stripped
+    if is_suffix_market_symbol(stripped, "au"):
+        return stripped.upper()
     us_symbol = normalize_us_hyphen_symbol(stripped)
     if us_symbol:
         return us_symbol
     if allow_watchlist_aliases:
         if parse_analysis_target(stripped).asset_type == ParseStatus.INDEX:
             return stripped
-        normalized = canonicalize_watchlist_code(stripped)
+        try:
+            normalized = canonicalize_watchlist_code(stripped)
+        except ValueError:  # e.g. malformed .AX symbols; report as 400, not 500
+            normalized = ""
         if _STOCK_CODE_RE.fullmatch(normalized):
             return normalized
     raise HTTPException(
@@ -152,7 +158,7 @@ def extract_from_image(
     except HTTPException:
         raise
     except Exception as e:
-        logger.warning(f"读取上传文件失败: {e}")
+        logger.warning(f"Failed to read uploaded file: {e}")
         raise HTTPException(
             status_code=400,
             detail={"error": "read_failed", "message": "读取上传文件失败"},
@@ -172,7 +178,7 @@ def extract_from_image(
     except ValueError as e:
         raise HTTPException(status_code=400, detail={"error": "extract_failed", "message": str(e)})
     except Exception as e:
-        logger.error(f"图片提取失败: {e}", exc_info=True)
+        logger.error(f"Image extraction failed: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={"error": "internal_error", "message": "图片提取失败"},
@@ -317,7 +323,7 @@ def get_watchlist(
     except ConfigConflictError as exc:
         raise api_error(409, "config_conflict", str(exc)) from exc
     except Exception as e:
-        logger.error(f"获取自选队列失败: {e}", exc_info=True)
+        logger.error(f"Failed to get watchlist: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={"error": "internal_error", "message": f"获取自选队列失败: {str(e)}"},
@@ -355,7 +361,7 @@ def add_to_watchlist(
     except ConfigConflictError as exc:
         raise api_error(409, "config_conflict", str(exc)) from exc
     except Exception as e:
-        logger.error(f"加入自选失败: {e}", exc_info=True)
+        logger.error(f"Failed to add to watchlist: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={"error": "internal_error", "message": f"加入自选失败: {str(e)}"},
@@ -395,7 +401,7 @@ def remove_from_watchlist(
     except ConfigConflictError as exc:
         raise api_error(409, "config_conflict", str(exc)) from exc
     except Exception as e:
-        logger.error(f"从自选删除失败: {e}", exc_info=True)
+        logger.error(f"Failed to remove from watchlist: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={"error": "internal_error", "message": f"从自选删除失败: {str(e)}"},
@@ -429,7 +435,7 @@ def get_stock_profile(
         )
     except Exception as exc:
         sanitized = sanitize_diagnostic_text(str(exc), max_length=300) or "internal profile error"
-        logger.error("获取个股研究聚合档案失败: %s", sanitized)
+        logger.error("Failed to get stock profile: %s", sanitized)
         raise HTTPException(
             status_code=500,
             detail={"error": "internal_error", "message": "获取个股研究聚合档案失败"},
@@ -495,7 +501,7 @@ def get_stock_quote(stock_code: str) -> StockQuote:
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"获取实时行情失败: {e}", exc_info=True)
+        logger.error(f"Failed to get realtime quote: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={
@@ -563,7 +569,9 @@ def get_stock_history(
             stock_code=stock_code,
             stock_name=result.get("stock_name"),
             period=period,
-            data=data
+            data=data,
+            price_adjustment=result.get("price_adjustment"),
+            ohlc_synthesized=result.get("ohlc_synthesized"),
         )
     
     except ValueError as e:
@@ -576,7 +584,7 @@ def get_stock_history(
             }
         )
     except Exception as e:
-        logger.error(f"获取历史行情失败: {e}", exc_info=True)
+        logger.error(f"Failed to get historical data: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={

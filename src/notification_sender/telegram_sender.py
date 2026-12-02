@@ -7,10 +7,12 @@ Telegram 发送提醒服务
 2. 通过 Telegram Bot API 发送 图片消息
 """
 import logging
-from typing import Iterator, Optional
-import requests
-import time
 import re
+import time
+from typing import Iterator, Optional
+
+import markdown2
+import requests
 
 from src.config import Config
 from src.formatters import _custom_unit_to_index, strip_hidden_markdown_metadata, utf16_len
@@ -18,6 +20,7 @@ from src.formatters import _custom_unit_to_index, strip_hidden_markdown_metadata
 
 logger = logging.getLogger(__name__)
 
+_RICH_MESSAGE_TEXT_LIMIT = 32768
 _INLINE_MARKUP = re.compile(
     r"(?P<escaped>\\[\\`*_\[\]()])"
     r"|\[(?P<label>[^\[\]\n]+)\]\((?P<url>https?://(?:[^\s()]|\([^()\n]*\))+)\)"
@@ -107,15 +110,7 @@ class TelegramSender:
         timeout_seconds: Optional[float] = None,
     ) -> bool:
         """
-        推送消息到 Telegram 机器人
-
-        Telegram Bot API 格式：
-        POST https://api.telegram.org/bot<token>/sendMessage
-        {
-            "chat_id": "xxx",
-            "text": "消息内容",
-            "entities": []
-        }
+        推送消息到 Telegram。含 Markdown 表格的报告使用富文本消息。
 
         Args:
             content: 消息内容（Markdown 格式）
@@ -139,16 +134,24 @@ class TelegramSender:
         message_thread_id = target_message_thread_id
 
         try:
-            # Telegram API 端点
-            api_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-
-            # Telegram 消息最大长度 4096（按 UTF-16 code unit 计）
-            max_length = 4096
-
             sanitized_content = strip_hidden_markdown_metadata(content).strip()
             if not sanitized_content:
                 logger.warning("Telegram message content is empty, skipping")
                 return False
+
+            api_base = f"https://api.telegram.org/bot{bot_token}"
+            if "|" in sanitized_content and "<table>\n<thead>" in markdown2.markdown(
+                sanitized_content, extras=["tables", "fenced-code-blocks"]
+            ):
+                if len(sanitized_content) <= _RICH_MESSAGE_TEXT_LIMIT:
+                    rich_result = self._send_telegram_rich_message(
+                        f"{api_base}/sendRichMessage", chat_id, sanitized_content,
+                        message_thread_id, timeout_seconds=timeout_seconds,
+                    )
+                    if rich_result is not None:
+                        return rich_result
+                else:
+                    logger.warning("Telegram rich message exceeds the text limit; sending regular text")
 
             text, entities = _render_telegram_text(sanitized_content)
             if not text.strip():
@@ -156,9 +159,9 @@ class TelegramSender:
                 return False
 
             all_success = True
-            for chunk, chunk_entities in _split_telegram_text(text, entities, max_length):
+            for chunk, chunk_entities in _split_telegram_text(text, entities, 4096):
                 if not self._send_telegram_message(
-                    api_url,
+                    f"{api_base}/sendMessage",
                     chat_id,
                     chunk,
                     message_thread_id,
@@ -173,6 +176,42 @@ class TelegramSender:
             import traceback
             logger.debug(traceback.format_exc())
             return False
+
+    def _send_telegram_rich_message(
+        self,
+        api_url: str,
+        chat_id: str,
+        markdown: str,
+        message_thread_id: Optional[str],
+        *,
+        timeout_seconds: Optional[float],
+    ) -> Optional[bool]:
+        """Return None only when Telegram explicitly rejects the rich content."""
+        payload = {"chat_id": chat_id, "rich_message": {"markdown": markdown}}
+        if message_thread_id:
+            payload["message_thread_id"] = message_thread_id
+
+        response = self._post_telegram_message(api_url, payload, timeout_seconds=timeout_seconds)
+        if response is None:
+            return False
+        try:
+            result = response.json()
+        except ValueError:
+            result = None
+        if isinstance(result, dict):
+            if response.status_code == 200 and result.get("ok") is True:
+                logger.info("Telegram rich message sent successfully")
+                return True
+            if response.status_code == 400 and result.get("ok") is False:
+                description = str(result.get("description") or "").lower()
+                if any(marker in description for marker in (
+                    "can't parse rich message", "can't parse markdown",
+                    "rich message is too long", "too many blocks", "too many columns",
+                )):
+                    logger.warning("Telegram rejected rich content; sending regular text")
+                    return None
+        logger.error("Telegram rich message failed: HTTP %s", response.status_code)
+        return False
 
     def _send_telegram_message(
         self,
@@ -196,6 +235,31 @@ class TelegramSender:
         if message_thread_id:
             payload['message_thread_id'] = message_thread_id
 
+        response = self._post_telegram_message(api_url, payload, timeout_seconds=timeout_seconds)
+        if response is None:
+            return False
+
+        if response.status_code == 200:
+            result = response.json()
+            if result.get('ok'):
+                logger.info("Telegram message sent successfully")
+                return True
+            error_desc = result.get('description', 'unknown error')
+            logger.error(f"Telegram returned error: {error_desc}")
+            if entities and self._should_fallback_to_plain_text(error_desc=error_desc):
+                return self._send_plain_text_fallback(api_url, payload, timeout_seconds=timeout_seconds)
+            return False
+
+        if entities and self._should_fallback_to_plain_text(response_text=response.text):
+            return self._send_plain_text_fallback(api_url, payload, timeout_seconds=timeout_seconds)
+        logger.error(f"Telegram request failed: HTTP {response.status_code}")
+        logger.error(f"Response body: {response.text}")
+        return False
+
+    def _post_telegram_message(
+        self, api_url: str, payload: dict, *, timeout_seconds: Optional[float],
+    ) -> Optional[requests.Response]:
+        """Share the delivery retry policy across ordinary and rich messages."""
         max_retries = 3
         for attempt in range(1, max_retries + 1):
             try:
@@ -203,52 +267,31 @@ class TelegramSender:
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
                 if attempt < max_retries:
                     delay = 2 ** attempt  # 2s, 4s
-                    logger.warning(f"Telegram request failed (attempt {attempt}/{max_retries}): {e}, "
-                                   f"retrying in {delay}s...")
+                    logger.warning("Telegram request failed (attempt %s/%s): %s; retrying in %ss",
+                                   attempt, max_retries, type(e).__name__, delay)
                     time.sleep(delay)
                     continue
-                else:
-                    logger.error(f"Telegram request failed after {max_retries} attempts: {e}")
-                    return False
+                logger.error("Telegram request failed after %s attempts: %s", max_retries, type(e).__name__)
+                return None
 
-            if response.status_code == 200:
-                result = response.json()
-                if result.get('ok'):
-                    logger.info("Telegram message sent successfully")
-                    return True
-                else:
-                    error_desc = result.get('description', 'unknown error')
-                    logger.error(f"Telegram returned error: {error_desc}")
-
-                    # Retry the same visible text if Telegram rejected its formatting.
-                    if entities and self._should_fallback_to_plain_text(error_desc=error_desc):
-                        return self._send_plain_text_fallback(api_url, payload, timeout_seconds=timeout_seconds)
-
-                    return False
-            elif response.status_code == 429:
+            if response.status_code == 429:
                 if attempt < max_retries:
                     retry_after = self._get_telegram_retry_after_seconds(response, attempt)
                     logger.warning(f"Telegram rate limited, retrying in {retry_after}s "
                                    f"(attempt {attempt}/{max_retries})...")
                     time.sleep(retry_after)
                     continue
-                else:
-                    logger.error(f"Telegram rate limited after {max_retries} attempts")
-                    return False
-            else:
-                if attempt < max_retries and response.status_code >= 500:
-                    delay = 2 ** attempt
-                    logger.warning(f"Telegram server error HTTP {response.status_code} "
-                                   f"(attempt {attempt}/{max_retries}), retrying in {delay}s...")
-                    time.sleep(delay)
-                    continue
-                if entities and self._should_fallback_to_plain_text(response_text=response.text):
-                    return self._send_plain_text_fallback(api_url, payload, timeout_seconds=timeout_seconds)
-                logger.error(f"Telegram request failed: HTTP {response.status_code}")
-                logger.error(f"Response body: {response.text}")
-                return False
+                logger.error(f"Telegram rate limited after {max_retries} attempts")
+                return None
+            if attempt < max_retries and response.status_code >= 500:
+                delay = 2 ** attempt
+                logger.warning(f"Telegram server error HTTP {response.status_code} "
+                               f"(attempt {attempt}/{max_retries}), retrying in {delay}s...")
+                time.sleep(delay)
+                continue
+            return response
 
-        return False
+        return None
 
     @staticmethod
     def _get_telegram_retry_after_seconds(response: requests.Response, attempt: int) -> int:

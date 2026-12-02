@@ -2694,8 +2694,11 @@ class TestTelegramSender(unittest.TestCase):
         self.assertEqual(second["text"], first["text"])
 
     @mock.patch("src.notification_sender.telegram_sender.requests.post")
-    def test_send_preserves_report_layout_and_clickable_links(self, mock_post):
-        mock_post.return_value = _response(200, {"ok": True})
+    def test_send_table_falls_back_to_regular_text_for_rejected_rich_content(self, mock_post):
+        mock_post.side_effect = [
+            _response(400, {"ok": False, "description": "Bad Request: can't parse rich message"}),
+            _response(200, {"ok": True}),
+        ]
         cfg = _config(telegram_bot_token="BOT", telegram_chat_id="CHAT")
         sender = TelegramSender(cfg)
         content = (
@@ -2710,6 +2713,8 @@ class TestTelegramSender(unittest.TestCase):
         result = sender.send_to_telegram(content)
 
         self.assertTrue(result)
+        self.assertTrue(mock_post.call_args_list[0].args[0].endswith("/sendRichMessage"))
+        self.assertTrue(mock_post.call_args_list[1].args[0].endswith("/sendMessage"))
         payload = mock_post.call_args.kwargs["json"]
         rendered = payload["text"]
         self.assertIn("日报", rendered)
@@ -2723,6 +2728,51 @@ class TestTelegramSender(unittest.TestCase):
             "length": 2,
         }])
         self.assertNotIn("# 日报", rendered)
+
+    @mock.patch("src.notification_sender.telegram_sender.time.sleep")
+    @mock.patch("src.notification_sender.telegram_sender.requests.post")
+    def test_send_table_passes_unsplit_rich_markdown_and_preserves_target(self, mock_post, mock_sleep):
+        mock_post.side_effect = [
+            _response(429, {"ok": False, "parameters": {"retry_after": 3}}),
+            _response(200, {"ok": True}),
+        ]
+        sender = TelegramSender(_config(
+            telegram_bot_token="BOT", telegram_chat_id="CHAT", telegram_message_thread_id=1,
+        ))
+        body = (
+            "# 日报\n\n"
+            "| 股票 | 信号 |\n| --- | :---: |\n| 600519 | **强势** |\n\n"
+            "[详情](https://example.com/report_(v2))\n\n" + "数据" * 2300
+        )
+        content = "[dsa-market-region]: # (cn)\n\n" + body
+
+        self.assertTrue(sender.send_to_telegram(content, chat_id="OVERRIDE", message_thread_id=9, timeout_seconds=4))
+        mock_sleep.assert_called_once_with(3)
+        self.assertEqual(mock_post.call_args_list, [
+            mock.call("https://api.telegram.org/botBOT/sendRichMessage",
+                      json={"chat_id": "OVERRIDE", "message_thread_id": 9, "rich_message": {"markdown": body}},
+                      timeout=4),
+        ] * 2)
+
+    @mock.patch("src.notification_sender.telegram_sender.requests.post")
+    def test_send_table_does_not_fallback_after_chat_error(self, mock_post):
+        mock_post.return_value = _response(400, {"ok": False, "description": "Bad Request: chat not found"})
+        sender = TelegramSender(_config(telegram_bot_token="BOT", telegram_chat_id="CHAT"))
+        self.assertFalse(sender.send_to_telegram("| 项目 | 数值 |\n| --- | --- |\n| A | 10 |"))
+        mock_post.assert_called_once()
+        self.assertTrue(mock_post.call_args.args[0].endswith("/sendRichMessage"))
+
+    @mock.patch("src.notification_sender.telegram_sender.requests.post")
+    def test_send_without_renderable_table_uses_regular_text(self, mock_post):
+        mock_post.return_value = _response(200, {"ok": True})
+        sender = TelegramSender(_config(telegram_bot_token="BOT", telegram_chat_id="CHAT"))
+        table = "| 项目 | 数值 |\n| --- | --- |\n| A | 10 |"
+        for content in ("比较 A | B", "```markdown\n" + table + "\n```",
+                        "<table><tr><td>example | data</td></tr></table>", table + "\n\n" + "字" * 32768):
+            with self.subTest(content=content[:25]):
+                mock_post.reset_mock()
+                self.assertTrue(sender.send_to_telegram(content))
+                self.assertTrue(all(call.args[0].endswith("/sendMessage") for call in mock_post.call_args_list))
 
     @mock.patch("src.notification_sender.telegram_sender.requests.post")
     def test_send_strips_hidden_market_region_metadata_from_text_payload(self, mock_post):

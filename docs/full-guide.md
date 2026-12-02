@@ -1302,7 +1302,7 @@ FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/your_hook_token
 4. 设置 `TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID`
 5. (可选) 如需发送到 Topic，设置 `TELEGRAM_MESSAGE_THREAD_ID` (从 Topic 链接末尾获取)
 
-Telegram 文本报告保留粗体、斜体、行内代码和链接。长报告会分条发送，股票名和正文中的普通标点按原样显示。
+含 Markdown 表格的报告默认通过 Telegram [富文本消息](https://core.telegram.org/bots/api#sendrichmessage)发送，表格在支持富文本的客户端中原生显示，无需转图。没有表格的通知仍用普通消息，保留粗体、斜体、行内代码和链接。超出富文本长度限制或被 Telegram 明确拒绝的富文本内容沿用普通文本分段发送。已启用 Telegram 图片通知时，图片路径不变。
 
 ### 邮件
 

@@ -1152,7 +1152,7 @@ For a full illustrated troubleshooting guide, see [docs/bot/feishu-bot-config.md
 4. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`
 5. (Optional) To send to Topic, set `TELEGRAM_MESSAGE_THREAD_ID` (get from Topic link)
 
-Telegram text reports preserve bold, italics, inline code, and links. Long reports are sent in multiple messages, and punctuation in stock names and body text is displayed literally.
+Reports with Markdown tables use Telegram [rich messages](https://core.telegram.org/bots/api#sendrichmessage) by default. Supported clients render the tables directly without converting them to images. Other notifications still use regular messages with bold, italics, inline code, and links. Reports that exceed the rich-text limit or whose rich content Telegram explicitly rejects fall back to regular text chunks. Telegram image notifications are unchanged when enabled.
 
 ### Email
 

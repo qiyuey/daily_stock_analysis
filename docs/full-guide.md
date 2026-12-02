@@ -510,7 +510,7 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 >   - `AnalysisReport.details.belong_boards` = 结构化报告详情中的关联板块列表；
 >   - `AnalysisReport.details.sector_rankings` = 结构化报告详情中的板块涨跌榜（用于前端板块联动展示）。
 >   - `AnalysisReport.details.concept_rankings` = 结构化报告详情中的概念/题材涨跌榜（用于前端关联板块信号匹配，以及通知表格按类型区分行业/概念）。
-> - 板块涨跌榜使用数据源顺序：与全局 priority 一致。
+> - 板块涨跌榜按全局 priority 选择数据源。AkShare 对每个榜单接口分别限时，行业榜依次尝试新浪、同花顺和东方财富，概念榜依次尝试同花顺和东方财富。资金流接口连接失败且无可用结果时，基本面诊断记录为取数失败。
 > - 超时控制为 `best-effort` 软超时：阶段会按预算快速降级继续执行，但不保证硬中断底层三方调用。
 > - `FUNDAMENTAL_STAGE_TIMEOUT_SECONDS=8.0` 表示新增基本面阶段的目标预算，不是严格硬 SLA；Windows、Docker 或免费数据源被限流时可继续调高到 `12-15s`。
 > - 若要硬 SLA，请在后续版本升级为子进程隔离执行并在超时后强制终止。

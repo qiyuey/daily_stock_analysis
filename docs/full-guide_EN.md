@@ -433,7 +433,7 @@ A Flex Web Service token can only download pre-configured Flex reports; it canno
 >   - `AnalysisReport.details.belong_boards` = related board list in structured report details;
 >   - `AnalysisReport.details.sector_rankings` = sector leaderboard in structured report details for board-linkage display.
 >   - `AnalysisReport.details.concept_rankings` = concept/theme leaderboard in structured report details for Web related-board signal matching and notification table type labels.
-> - **Sector leaderboard** uses a fixed fallback order: consistent with global priority.
+> - Board rankings follow the global provider priority. AkShare limits the wait for each endpoint. Industry rankings try Sina, Tonghuashun, then Eastmoney. Concept rankings try Tonghuashun, then Eastmoney. If a capital-flow request fails and no data is available, fundamental diagnostics record a fetch failure.
 > - **Timeout control** is a `best-effort` soft timeout: the stage will quickly degrade and continue execution based on the budget, but does not guarantee a hard interrupt of underlying third-party network calls.
 > - `FUNDAMENTAL_STAGE_TIMEOUT_SECONDS=8.0` indicates the target budget for the newly added fundamental stage, not a strict hard SLA; Windows, Docker, or rate-limited free data sources can raise it to `12-15s`.
 > - For a hard SLA, please upgrade to isolated child process execution in future versions to forcefully terminate timeout tasks.

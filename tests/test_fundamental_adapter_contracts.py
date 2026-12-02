@@ -70,6 +70,26 @@ def test_capital_flow_failure_keeps_sector_amounts_without_wrong_fallback(monkey
     assert result["errors"] == ["stock_individual_fund_flow:ConnectionError"]
 
 
+def test_capital_flow_connection_failure_reaches_report_as_failed(monkeypatch):
+    import requests
+    from data_provider.base import DataFetcherManager
+
+    def disconnect(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("connection closed")
+
+    monkeypatch.setattr(requests, "get", disconnect)
+    cfg = SimpleNamespace(fundamental_fetch_timeout_seconds=2.0, fundamental_retry_max=1)
+    monkeypatch.setattr("src.config.get_config", lambda: cfg)
+    result = DataFetcherManager(fetchers=[]).get_capital_flow_context("600941")
+
+    assert result["status"] == result["coverage"]["status"] == "failed"
+    assert result["data"]["stock_flow"] == {}
+    assert result["errors"] == [
+        "stock_individual_fund_flow:ConnectionError",
+        "stock_sector_fund_flow_rank:ConnectionError",
+    ]
+
+
 @pytest.mark.parametrize("amounts", [
     ["-", None, float("nan")],
     [float("inf"), float("-inf"), pd.NA],

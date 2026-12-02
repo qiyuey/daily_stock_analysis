@@ -1,13 +1,42 @@
 # -*- coding: utf-8 -*-
-"""Regression tests for AkShare market statistics timeout handling."""
+"""Regression tests for AkShare market statistics and board ranking timeouts."""
 
 import sys
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 
 from data_provider.akshare_fetcher import AkshareFetcher
+
+
+@pytest.mark.parametrize("method, sources", [
+    ("get_sector_rankings", ["stock_sector_spot", "stock_fund_flow_industry"]),
+    ("get_concept_rankings", ["stock_fund_flow_concept"]),
+])
+def test_board_rankings_use_tonghuashun_within_source_timeout(monkeypatch, method, sources):
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(**{name: object() for name in sources}))
+    calls = []
+
+    def fetch(_func, *, timeout, call_name, **kwargs):
+        assert timeout > 0
+        calls.append(call_name)
+        if call_name == "stock_sector_spot":
+            raise TimeoutError("Sina timeout")
+        assert kwargs == {"symbol": "即时"}
+        return pd.DataFrame({
+            "行业": ["通信", "电力", "缺报价", "无穷值", None],
+            "行业-涨跌幅": ["2.25%", "-1.4%", "-", "inf", "90%"],
+        })
+
+    monkeypatch.setattr("data_provider.akshare_fetcher._akshare_call_with_timeout", fetch)
+    fetcher = AkshareFetcher(sleep_min=0, sleep_max=0)
+    assert getattr(fetcher, method)(1) == (
+        [{"name": "通信", "change_pct": 2.25}],
+        [{"name": "电力", "change_pct": -1.4}],
+    )
+    assert calls == sources
 
 
 def _market_frame() -> pd.DataFrame:

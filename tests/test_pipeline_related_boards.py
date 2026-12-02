@@ -36,13 +36,15 @@ class _SlowConceptRankingFetcher:
 
 
 class _HangingConceptRankingFetcher:
-    def __init__(self, delay_seconds: float = 0.5) -> None:
+    def __init__(self) -> None:
         self.calls = 0
-        self.delay_seconds = delay_seconds
+        self.release = threading.Event()
+        self.worker = None
 
     def get_concept_rankings(self, n: int = 5):
         self.calls += 1
-        time.sleep(self.delay_seconds)
+        self.worker = threading.current_thread()
+        self.release.wait(timeout=2.0)
         return (
             [{"name": f"top-{n}", "change_pct": 1.0}],
             [{"name": f"bottom-{n}", "change_pct": -1.0}],
@@ -183,13 +185,20 @@ class PipelineRelatedBoardsTestCase(unittest.TestCase):
         pipeline._concept_rankings_cache_lock = threading.Lock()
 
         start = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            first = executor.submit(pipeline._get_concept_rankings_for_market, "cn")
-            second = executor.submit(pipeline._get_concept_rankings_for_market, "cn")
-            first_result = first.result()
-            second_result = second.result()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first = executor.submit(pipeline._get_concept_rankings_for_market, "cn")
+                second = executor.submit(pipeline._get_concept_rankings_for_market, "cn")
+                first_result = first.result()
+                second_result = second.result()
+            duration = time.perf_counter() - start
+        finally:
+            fetcher.release.set()
+            if fetcher.worker is not None:
+                fetcher.worker.join(timeout=1.0)
 
-        duration = time.perf_counter() - start
+        self.assertIsNotNone(fetcher.worker)
+        self.assertFalse(fetcher.worker.is_alive())
         self.assertLess(duration, 0.30)
         self.assertEqual(first_result, ([], []))
         self.assertEqual(second_result, ([], []))

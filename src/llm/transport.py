@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Unified internal LLM transport facade and native 4-protocol router/transport.
+"""Unified native 4-protocol HTTPX + SSE LLM transport and pooled router.
 
-Phase 1 (Issue #2622) centralized all runtime ``litellm`` interactions behind
-``LLMTransport``. Phase 2 plugs in the native 4-protocol HTTPX + SSE engine
-(``NativeUnifiedTransport`` + ``NativeUnifiedRouter``) controlled by the
-env-only ``LLM_TRANSPORT_MODE`` switch (default ``litellm``; opt-in ``auto``
-per-alias hybrid or strict ``native``).
+All runtime LLM calls (OpenAI Chat/Responses, Anthropic Messages, Google Gemini
+REST, Azure OpenAI/Foundry, Cohere OpenAI-compatibility, Vertex AI Gemini/Claude,
+Ollama, Hermes, and custom OpenAI-compatible relays) execute exclusively through
+this native HTTPX + SSE transport with zero ``litellm`` or ``openai`` SDK imports.
 """
 
 from __future__ import annotations
@@ -13,14 +12,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 import copy
-import importlib
 import logging
 import math
 import os
 import sys
 import threading
 import time
-import weakref
 from typing import (
     Any,
     Callable,
@@ -61,7 +58,6 @@ from src.llm.native_types import (
     NativeConnectionError,
     NativeContentFilterError,
     NativeContextWindowExceededError,
-    NativeIncompleteStreamError,
     NativeNotFoundError,
     NativeProviderBlockedError,
     NativeRateLimitError,
@@ -92,23 +88,17 @@ _NATIVE_EXCEPTION_MAP: Dict[str, type[BaseException]] = {
     "ContentPolicyViolationError": NativeContentFilterError,
 }
 
-# Shared dynamic model pricing registry across native and hybrid fallback paths.
+# Shared dynamic model pricing registry for telemetry/usage cost lookup.
 _SHARED_MODEL_COSTS_LOCK = threading.Lock()
 _SHARED_MODEL_COSTS: Dict[str, Any] = {}
 
-
-def _apply_disable_streaming_logging(module: Any) -> None:
-    """Keep LiteLLM per-chunk async streaming logging disabled (Issue #2524)."""
-    if module is None:
-        return
-    try:
-        setattr(module, "disable_streaming_logging", True)
-    except (AttributeError, TypeError):
-        pass
+# Emit at most one deprecation warning per distinct legacy LLM_TRANSPORT_MODE value.
+_WARNED_DEPRECATED_MODES_LOCK = threading.Lock()
+_WARNED_DEPRECATED_MODES: set[str] = set()
 
 
 def resolve_litellm_params_env(params: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-    """Return a non-mutating copy of ``litellm_params`` with ``os.environ/`` resolved."""
+    """Return a non-mutating copy of deployment params with ``os.environ/`` resolved."""
     if not isinstance(params, Mapping):
         return {}
     resolved: Dict[str, Any] = {}
@@ -156,19 +146,8 @@ def _is_responses_api_surface(api_surface: Any) -> bool:
     return raw_surface in {"responses", "response", "responses_api"}
 
 
-def _encode_litellm_responses_wire_model(model: Any, api_surface: Any) -> Any:
-    """Apply LiteLLM's ``openai/responses/<model>`` encoding when ``api_surface`` is responses."""
-    if not _is_responses_api_surface(api_surface):
-        return model
-    if not isinstance(model, str) or not model.strip():
-        return model
-    from src.config import apply_litellm_api_surface
-
-    return apply_litellm_api_surface(model.strip(), "responses")
-
-
 def _validate_prebuilt_router_api_surface(router: Any, model: Any, api_surface: Any) -> None:
-    """Fail closed if a caller requests Responses on a prebuilt router without Responses deployments."""
+    """Fail closed if a caller requests Responses on a prebuilt custom router without Responses deployments."""
     if not _is_responses_api_surface(api_surface):
         return
     target = str(model or "").strip()
@@ -181,8 +160,6 @@ def _validate_prebuilt_router_api_surface(router: Any, model: Any, api_surface: 
             continue
         params = entry.get("litellm_params")
         wire = str(params.get("model") or "").strip() if isinstance(params, Mapping) else ""
-        # P1-2 & P1-6b: Match reachable deployments by exact alias (model_name, falling back to wire
-        # only when model_name is empty) even if the alias string itself contains "/responses/".
         alias = str(entry.get("model_name") or "").strip() or wire
         if not target or target == alias:
             matching_entries.append(entry)
@@ -199,6 +176,25 @@ def _validate_prebuilt_router_api_surface(router: Any, model: Any, api_surface: 
         raise ValueError(
             f"Router deployment for model '{target}' is not configured for the OpenAI Responses API surface"
         )
+
+
+def _strip_internal_router_kwargs(kwargs: Mapping[str, Any]) -> Dict[str, Any]:
+    """Strip internal metadata keys before invoking a custom/mock prebuilt router."""
+    cleaned: Dict[str, Any] = {}
+    for key, value in kwargs.items():
+        if key in {"wire_protocol", "dsa_channel_protocol"} or str(key).startswith("_dsa_"):
+            continue
+        if key == "extra_body" and isinstance(value, Mapping):
+            filtered_extra = {
+                ek: ev
+                for ek, ev in value.items()
+                if ek not in {"wire_protocol", "dsa_channel_protocol"} and not str(ek).startswith("_dsa_")
+            }
+            if filtered_extra or not value:
+                cleaned[key] = filtered_extra
+            continue
+        cleaned[key] = value
+    return cleaned
 
 
 def normalize_deployment_spec(entry: Mapping[str, Any]) -> DeploymentSpec:
@@ -302,7 +298,7 @@ def _is_cjk_char(ch: str) -> bool:
 
 
 def estimate_tokens_fallback(text: str) -> int:
-    """CJK-aware fallback token estimate used when a tokenizer is unavailable."""
+    """CJK-aware token estimate used for prompt budgeting."""
     normalized = str(text or "")
     if not normalized:
         return 0
@@ -338,291 +334,76 @@ class LLMTransport(Protocol):
     def resolve_exception(self, name: str) -> type[BaseException]: ...
 
 
-class LiteLLMPatchProxy:
-    """Lazy compatibility surface preserving legacy ``module.litellm.<attr>`` test mocks."""
-
-    def __init__(self, *, disable_streaming_logging: bool = False) -> None:
-        self.completion: Optional[Callable[..., Any]] = None
-        self.register_model: Optional[Callable[..., Any]] = None
-        self.model_cost: Optional[Dict[str, Any]] = None
-        self.RateLimitError: Optional[type[BaseException]] = None
-        self.ContextWindowExceededError: Optional[type[BaseException]] = None
-        if disable_streaming_logging:
-            self.disable_streaming_logging = True
-
-
-def create_litellm_compat_proxy(*, disable_streaming_logging: bool = False) -> LiteLLMPatchProxy:
-    """Create a lazy compatibility proxy without importing LiteLLM at module load time."""
-    if disable_streaming_logging:
-        _apply_disable_streaming_logging(sys.modules.get("litellm"))
-    return LiteLLMPatchProxy(disable_streaming_logging=disable_streaming_logging)
-
-
-_SYNTHETIC_EXCEPTIONS: Dict[str, type[BaseException]] = {}
-
-
-def _build_synthetic_exception(name: str) -> type[BaseException]:
-    cached = _SYNTHETIC_EXCEPTIONS.get(name)
-    if cached is not None:
-        return cached
-
-    class _FallbackLiteLLMError(Exception):
-        pass
-
-    _FallbackLiteLLMError.__name__ = f"Fallback{name}"
-    _SYNTHETIC_EXCEPTIONS[name] = _FallbackLiteLLMError
-    return _FallbackLiteLLMError
-
-
-_MATERIALIZED_FALLBACK_TRANSPORTS: "weakref.WeakSet[Any]" = weakref.WeakSet()
-_PRICING_SYNC_LOCK = threading.Lock()
-
-
-def _tag_response_transport_engine(response: Any, engine: str) -> Any:
-    """Tag confirmed transport engine (``native`` or ``litellm``) onto response/stream (P1-13)."""
-    if response is None or engine not in {"native", "litellm"}:
-        return response
-    hidden = getattr(response, "_hidden_params", None)
-    if isinstance(hidden, dict):
-        hidden["transport_engine"] = engine
-        return response
-    try:
-        setattr(response, "transport_engine", engine)
-    except Exception:
-        pass
-    return response
-
-
-def _strip_internal_litellm_kwargs(kwargs: Mapping[str, Any]) -> Dict[str, Any]:
-    """Strip native-only transport metadata keys before calling LiteLLM SDK (including extra_body, F5)."""
-    cleaned: Dict[str, Any] = {}
-    for key, value in kwargs.items():
-        if key in {"wire_protocol", "dsa_channel_protocol"} or str(key).startswith("_dsa_"):
-            continue
-        if key == "extra_body" and isinstance(value, Mapping):
-            filtered_extra = {
-                ek: ev
-                for ek, ev in value.items()
-                if ek not in {"wire_protocol", "dsa_channel_protocol"} and not str(ek).startswith("_dsa_")
-            }
-            if filtered_extra or not value:
-                cleaned[key] = filtered_extra
-            continue
-        cleaned[key] = value
-    return cleaned
-
-
 _HARD_CONFIG_ERROR_REASONS = frozenset(
     {
         "invalid_deployment_param",
         "unsupported_channel_protocol",
         "unresolved_endpoint_env",
         "conflicting_api_base",
+        "conflicting_api_version",
         "endpoint_surface_mismatch",
     }
 )
 
 
-def _is_synthetic_zero_cost_spec(spec: Any) -> bool:
-    if not isinstance(spec, Mapping):
-        return False
-    return spec.get("input_cost_per_token") == 0.0 and spec.get("output_cost_per_token") == 0.0
-
-
-def _sync_shared_pricing_to_transport(
-    transport: Optional[LLMTransport],
-    entries: Optional[Mapping[str, Any]] = None,
-) -> None:
-    """Mirror dynamically registered model costs into a fallback transport without clobbering SDK costs (P1-14, F5)."""
-    if transport is None:
-        return
-    try:
-        _MATERIALIZED_FALLBACK_TRANSPORTS.add(transport)
-    except TypeError:
-        pass
-    try:
-        # F5: Acquire _PRICING_SYNC_LOCK BEFORE snapshotting _SHARED_MODEL_COSTS so an older
-        # snapshot can never revert a newer concurrent price update (strict lock order: sync -> costs).
-        with _PRICING_SYNC_LOCK:
-            with _SHARED_MODEL_COSTS_LOCK:
-                if entries is None:
-                    snapshot = dict(_SHARED_MODEL_COSTS)
-                else:
-                    snapshot = {
-                        k: _SHARED_MODEL_COSTS.get(k, v)
-                        for k, v in entries.items()
-                    }
-            if not snapshot or not transport.can_register_model():
-                return
-            existing_costs = transport.get_model_cost()
-            filtered: Dict[str, Any] = {}
-            for model_name, spec in snapshot.items():
-                # P1-14: Never overwrite an existing built-in LiteLLM cost with synthetic 0.0 fallback defaults.
-                if model_name in existing_costs and _is_synthetic_zero_cost_spec(spec):
-                    continue
-                filtered[model_name] = spec
-            if filtered:
-                sync_register = getattr(transport, "_register_model_sdk_only", None) or transport.register_model
-                sync_register(filtered)
-    except Exception as exc:
-        logger.debug("Skipping shared model cost sync to fallback transport: %s", exc)
-
-
-class LiteLLMTransport:
-    """Default ``LLMTransport`` backed lazily by ``litellm``."""
-
-    transport_engine: str = "litellm"
-
-    @staticmethod
-    def _load_litellm() -> Any:
-        if "litellm" not in sys.modules:
-            os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
-        module = importlib.import_module("litellm")
-        _apply_disable_streaming_logging(module)
-        return module
-
-    def completion(self, **kwargs: Any) -> Any:
-        payload = _strip_internal_litellm_kwargs(kwargs)
-        api_surface = payload.pop("api_surface", None)
-        if api_surface and "model" in payload:
-            payload["model"] = _encode_litellm_responses_wire_model(payload["model"], api_surface)
-        return _tag_response_transport_engine(
-            self._load_litellm().completion(**payload),
-            "litellm",
-        )
-
-    def create_router(self, model_list: List[Dict[str, Any]], **kwargs: Any) -> Any:
-        module = self._load_litellm()
-        router_cls = getattr(module, "Router", None)
-        if router_cls is None:
-            router_cls = importlib.import_module("litellm").Router
-        sanitized_list: List[Dict[str, Any]] = []
-        changed = False
-        for entry in model_list:
-            if isinstance(entry, dict):
-                params = entry.get("litellm_params")
-                model_info = entry.get("model_info")
-                if isinstance(params, dict):
-                    effective_surface = (
-                        model_info.get("dsa_api_surface")
-                        if isinstance(model_info, Mapping)
-                        else None
-                    ) or params.get("api_surface")
-                    has_internal_keys = any(
-                        k in {"api_surface", "wire_protocol", "dsa_channel_protocol"} or str(k).startswith("_dsa_")
-                        for k in params
-                    )
-                    raw_wire_model = params.get("model") or entry.get("model_name")
-                    try:
-                        encoded_wire_model = _encode_litellm_responses_wire_model(
-                            raw_wire_model,
-                            effective_surface,
-                        )
-                    except ValueError as exc:
-                        logger.warning(
-                            "Skipping Responses wire-model encoding for router entry %r: %s",
-                            raw_wire_model,
-                            exc,
-                        )
-                        encoded_wire_model = raw_wire_model
-                    if has_internal_keys or encoded_wire_model != params.get("model"):
-                        copied_params = _strip_internal_litellm_kwargs(params)
-                        copied_params.pop("api_surface", None)
-                        if encoded_wire_model:
-                            copied_params["model"] = encoded_wire_model
-                        copied_entry = dict(entry)
-                        copied_entry["litellm_params"] = copied_params
-                        sanitized_list.append(copied_entry)
-                        changed = True
-                        continue
-            sanitized_list.append(entry)
-        return router_cls(model_list=sanitized_list if changed else model_list, **kwargs)
-
-    def can_register_model(self) -> bool:
-        try:
-            module = self._load_litellm()
-        except Exception:
-            return False
-        return callable(getattr(module, "register_model", None))
-
-    def _register_model_sdk_only(self, model_cost: Mapping[str, Any]) -> None:
-        register = getattr(self._load_litellm(), "register_model", None)
-        if callable(register):
-            register(dict(model_cost))
-
-    def register_model(self, model_cost: Mapping[str, Any]) -> None:
-        with _SHARED_MODEL_COSTS_LOCK:
-            _SHARED_MODEL_COSTS.update(dict(model_cost))
-        self._register_model_sdk_only(model_cost)
-
-    def get_model_cost(self) -> Dict[str, Any]:
-        try:
-            module = self._load_litellm()
-        except Exception:
-            with _SHARED_MODEL_COSTS_LOCK:
-                return dict(_SHARED_MODEL_COSTS)
-        cost_map = getattr(module, "model_cost", {})
-        if isinstance(cost_map, dict):
-            return cost_map
-        return {}
-
-    def estimate_tokens(self, text: str, *, model: Optional[str] = None) -> int:
-        normalized_text = str(text or "")
-        if not normalized_text:
-            return 0
-        try:
-            count = self._load_litellm().token_counter(model=model, text=normalized_text)
-            parsed = int(count or 0)
-            if parsed > 0:
-                return parsed
-            logger.debug(
-                "Token counter returned non-positive count for non-empty text; using CJK-aware heuristic"
-            )
-            return estimate_tokens_fallback(normalized_text)
-        except Exception as exc:
-            logger.debug("Token counter failed; using CJK-aware character heuristic: %s", exc)
-            return estimate_tokens_fallback(normalized_text)
-
-    def get_model_providers(self) -> frozenset[str]:
-        # R9 / P2: Transport-mode-independent canonical LiteLLM provider registry
-        # matching litellm.types.utils.LlmProviders without importing litellm.
-        return CANONICAL_LITELLM_PROVIDERS
-
-    def disable_streaming_logging(self) -> None:
-        _apply_disable_streaming_logging(sys.modules.get("litellm"))
-
-    def silence_logs(self) -> None:
-        os.environ.setdefault("LITELLM_LOG", "ERROR")
-        try:
-            module = self._load_litellm()
-            for attr, value in (
-                ("set_verbose", False),
-                ("suppress_debug_info", True),
-                ("disable_streaming_logging", True),
-            ):
-                try:
-                    setattr(module, attr, value)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        for logger_name in ("LiteLLM", "litellm"):
-            logging.getLogger(logger_name).setLevel(logging.WARNING)
-
-    def resolve_exception(self, name: str) -> type[BaseException]:
-        try:
-            module = self._load_litellm()
-        except Exception:
-            return _build_synthetic_exception(name)
-        exc = getattr(module, name, None)
-        if isinstance(exc, type) and issubclass(exc, BaseException):
-            return exc
-        return _build_synthetic_exception(name)
-
-
 # ============================================================
-# Phase 2: Native 4-Protocol HTTPX + SSE Router & Transport
+# Native 4-Protocol HTTPX + SSE Router & Transport
 # ============================================================
+
+
+def _apply_deployment_generation_policy(
+    entry: DeploymentSpec,
+    kwargs: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Apply per-deployment temperature policy right before protocol serialization.
+
+    Ensures:
+    1. Models that reject ``temperature`` (e.g. Claude 5+, GPT-5/6, o-series)
+       omit it even when a YAML deployment sets ``litellm_params.temperature``.
+    2. Mixed-provider shared aliases preserve the caller's requested temperature
+       when failing over from an omitting deployment to a non-omitting backup.
+    """
+    from src.llm.generation_params import (
+        _merge_omit_params,
+        resolve_litellm_temperature_directive,
+    )
+
+    effective = dict(kwargs)
+    thinking_context: Dict[str, Any] = {}
+    if isinstance(entry.extra_body, Mapping):
+        thinking_context["extra_body"] = dict(entry.extra_body)
+    if isinstance(entry.request_defaults, Mapping) and "thinking" in entry.request_defaults:
+        thinking_context["thinking"] = entry.request_defaults["thinking"]
+    if "thinking" in effective:
+        thinking_context["thinking"] = effective["thinking"]
+    if isinstance(effective.get("extra_body"), Mapping):
+        merged_extra = dict(thinking_context.get("extra_body") or {})
+        merged_extra.update(effective["extra_body"])
+        thinking_context["extra_body"] = merged_extra
+
+    directive = resolve_litellm_temperature_directive(
+        entry.wire_model,
+        request_overrides=thinking_context,
+    )
+    existing_omits = _merge_omit_params(effective.get("_dsa_omit_params"))
+
+    if directive.omit_temperature:
+        effective.pop("temperature", None)
+        effective["_dsa_omit_params"] = _merge_omit_params(existing_omits, to_add=("temperature",))
+    elif directive.temperature is not None and "temperature" not in existing_omits:
+        if (
+            "temperature" in effective
+            or effective.get("_dsa_requested_temperature") is not None
+            or (isinstance(entry.request_defaults, Mapping) and "temperature" in entry.request_defaults)
+        ):
+            effective["temperature"] = directive.temperature
+    elif (
+        "temperature" not in effective
+        and "temperature" not in existing_omits
+        and effective.get("_dsa_requested_temperature") is not None
+    ):
+        effective["temperature"] = effective["_dsa_requested_temperature"]
+    return effective
 
 
 def _prepare_protocol_request(
@@ -633,22 +414,23 @@ def _prepare_protocol_request(
     *,
     default_timeout: float = 120.0,
 ) -> PreparedRequest:
+    effective_kwargs = _apply_deployment_generation_policy(entry, kwargs)
     if entry.protocol == "anthropic":
         from src.llm.anthropic_transport import prepare_anthropic_request
 
         return prepare_anthropic_request(
-            entry, messages, stream, kwargs, default_timeout=default_timeout
+            entry, messages, stream, effective_kwargs, default_timeout=default_timeout
         )
     if entry.protocol == "gemini":
         from src.llm.gemini_transport import prepare_gemini_request
 
         return prepare_gemini_request(
-            entry, messages, stream, kwargs, default_timeout=default_timeout
+            entry, messages, stream, effective_kwargs, default_timeout=default_timeout
         )
     from src.llm.openai_transport import prepare_openai_request
 
     return prepare_openai_request(
-        entry, messages, stream, kwargs, default_timeout=default_timeout
+        entry, messages, stream, effective_kwargs, default_timeout=default_timeout
     )
 
 
@@ -717,7 +499,7 @@ def _iter_protocol_stream_chunks(
 
 
 class NativeUnifiedRouter:
-    """Pooled 4-protocol router with R6 exact alias matching and R7 per-alias hybrid routing."""
+    """Pooled 4-protocol HTTPX router with exact alias matching and per-alias error isolation."""
 
     _dsa_accepts_transport_metadata = True
 
@@ -726,7 +508,6 @@ class NativeUnifiedRouter:
         model_list: Optional[List[Dict[str, Any]]] = None,
         *,
         pool: Optional[DeploymentPool] = None,
-        fallback_transport: Optional[LLMTransport] = None,
         http_transport: Optional[Any] = None,
         timeout: float = 120.0,
         num_retries: int = 2,
@@ -738,8 +519,8 @@ class NativeUnifiedRouter:
         allowed_fails: Optional[int] = None,
         **_extra_kwargs: Any,
     ) -> None:
+        del routing_strategy, allowed_fails, _extra_kwargs
         self.model_list: List[Dict[str, Any]] = list(model_list or [])
-        self._fallback_transport = fallback_transport
         self._http_transport = http_transport
         self._timeout = float(timeout)
         self._num_retries = max(0, int(num_retries))
@@ -747,18 +528,7 @@ class NativeUnifiedRouter:
         self._clock = clock
         self._now_wall = now_wall
         self._sleep_fn = sleep_fn
-        self._router_kwargs: Dict[str, Any] = {
-            "num_retries": self._num_retries,
-        }
-        if routing_strategy is not None:
-            self._router_kwargs["routing_strategy"] = routing_strategy
-        if allowed_fails is not None:
-            self._router_kwargs["allowed_fails"] = allowed_fails
-        self._router_kwargs.update(_extra_kwargs)
-
-        self._fallback_entries_by_alias: Dict[str, List[Dict[str, Any]]] = {}
-        self._fallback_router: Optional[Any] = None
-        self._fallback_router_lock = threading.Lock()
+        self._alias_errors: Dict[str, NativeConfigError] = {}
         self._deployment_clients: Dict[str, Any] = {}
         self._populated = False
 
@@ -767,7 +537,6 @@ class NativeUnifiedRouter:
             self._populated = bool(pool.deployments)
         else:
             native_specs: List[DeploymentSpec] = []
-            # Group entries by exact alias so R7 hybrid routing decides per alias group.
             grouped: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
             for idx, raw_entry in enumerate(self.model_list):
                 if not isinstance(raw_entry, Mapping):
@@ -787,14 +556,22 @@ class NativeUnifiedRouter:
                 group_clients: Dict[str, Any] = {}
                 first_unsupported: Optional[Unsupported] = None
                 hard_config_error: Optional[Unsupported] = None
-                # F1: Scan ALL entries in the alias group so hard config errors never hide
-                # behind an earlier delegatable Unsupported entry.
+                # Scan ALL entries in the alias group so a hard config error is never masked,
+                # and isolate broken aliases without taking down independent healthy aliases.
                 for idx, entry_dict in indexed_entries:
-                    res = resolve_deployment(
-                        entry_dict,
-                        deployment_id=f"{alias}:{idx}",
-                        alias=alias,
-                    )
+                    try:
+                        res = resolve_deployment(
+                            entry_dict,
+                            deployment_id=f"{alias}:{idx}",
+                            alias=alias,
+                        )
+                    except Exception as exc:
+                        res = Unsupported(
+                            reason="invalid_deployment_param",
+                            provider="",
+                            detail=f"Malformed deployment configuration: {exc}",
+                            model=alias,
+                        )
                     if isinstance(res, Unsupported):
                         if first_unsupported is None:
                             first_unsupported = res
@@ -806,30 +583,30 @@ class NativeUnifiedRouter:
                     if isinstance(raw_params, Mapping):
                         _, dep_client_base, dep_http = extract_client_overrides(raw_params)
                         if dep_http is not None:
-                            # P0-3b: Only bind deployment client when its base origin matches res.api_base.
                             dep_origin = url_origin(dep_client_base) if dep_client_base else None
                             res_origin = url_origin(res.api_base)
                             if dep_origin is None or (res_origin is not None and dep_origin == res_origin):
                                 group_clients[res.deployment_id] = dep_http
 
-                if hard_config_error is not None:
-                    # F1 & P1-5: Hard deployment config errors fail closed in BOTH native and auto modes.
-                    raise NativeConfigError(
-                        f"Alias '{alias}' cannot run in native transport: {hard_config_error.detail}",
+                chosen_err = hard_config_error or first_unsupported
+                if chosen_err is not None:
+                    # Put the short actionable detail first and cap strictly to <= 240 chars
+                    # AFTER redaction, keeping alias on structured metadata.
+                    err_message = str(chosen_err.detail or "").strip()
+                    if alias and alias not in err_message and len(err_message) + len(alias) + 10 <= 236:
+                        err_message = f"{err_message} (alias: {alias})"
+                    alias_exc = NativeConfigError(
+                        err_message,
                         status_code=400,
-                        provider=hard_config_error.provider,
-                        error_code=hard_config_error.reason,
+                        provider=chosen_err.provider,
+                        error_code=chosen_err.reason,
                     )
-                if first_unsupported is not None:
-                    if self._fallback_transport is not None:
-                        self._fallback_entries_by_alias[alias] = [e for _, e in indexed_entries]
-                    else:
-                        raise NativeConfigError(
-                            f"Alias '{alias}' cannot run in native transport: {first_unsupported.detail}",
-                            status_code=400,
-                            provider=first_unsupported.provider,
-                            error_code=first_unsupported.reason,
-                        )
+                    if len(alias_exc.message) > 240:
+                        capped = alias_exc.message[:237].rstrip() + "..."
+                        alias_exc.message = capped
+                        alias_exc.args = (capped,)
+                    setattr(alias_exc, "alias", alias)
+                    self._alias_errors[alias] = alias_exc
                 else:
                     native_specs.extend(resolved_group)
                     self._deployment_clients.update(group_clients)
@@ -846,28 +623,9 @@ class NativeUnifiedRouter:
         return self._pool
 
     @property
-    def fallback_aliases(self) -> frozenset[str]:
-        """Return exact aliases delegated to the fallback transport in ``auto`` mode."""
-        return frozenset(self._fallback_entries_by_alias.keys())
-
-    def _get_or_create_fallback_router(self) -> Any:
-        with self._fallback_router_lock:
-            if self._fallback_router is not None:
-                return self._fallback_router
-            if self._fallback_transport is None:
-                raise NativeConfigError(
-                    "Fallback transport is unavailable in strict native mode",
-                    status_code=400,
-                )
-            _sync_shared_pricing_to_transport(self._fallback_transport)
-            all_fallback_entries: List[Dict[str, Any]] = []
-            for entries in self._fallback_entries_by_alias.values():
-                all_fallback_entries.extend(entries)
-            self._fallback_router = self._fallback_transport.create_router(
-                all_fallback_entries,
-                **self._router_kwargs,
-            )
-            return self._fallback_router
+    def alias_errors(self) -> Dict[str, NativeConfigError]:
+        """Return isolated per-alias configuration errors captured during router setup."""
+        return dict(self._alias_errors)
 
     def _prepare_request(
         self,
@@ -892,7 +650,7 @@ class NativeUnifiedRouter:
         stream: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Execute pooled completion with R6 exact alias matching and R7 per-alias delegation."""
+        """Execute pooled completion with exact alias matching and isolated per-alias errors."""
         req_kwargs = dict(kwargs)
         raw_retries = req_kwargs.pop("num_retries", self._num_retries)
         effective_retries = max(0, int(raw_retries if raw_retries is not None else self._num_retries))
@@ -908,27 +666,13 @@ class NativeUnifiedRouter:
 
         if self._populated:
             if self._pool.has_alias(target_alias):
-                # P1-3: Peek without advancing round-robin cursor; engine advances once on attempt 0.
                 candidates = self._pool.peek_candidates(target_alias)
                 using_pool = True
-            elif target_alias in self._fallback_entries_by_alias:
-                _sync_shared_pricing_to_transport(self._fallback_transport)
-                fallback_router = self._get_or_create_fallback_router()
-                return _tag_response_transport_engine(
-                    dispatch_completion(
-                        router=fallback_router,
-                        model=target_alias,
-                        messages=messages,
-                        stream=stream,
-                        num_retries=effective_retries,
-                        **req_kwargs,
-                    ),
-                    "litellm",
-                )
+            elif target_alias in self._alias_errors:
+                raise self._alias_errors[target_alias]
             else:
-                # R6: Never silently create an ephemeral entry on a populated router miss.
                 raise NativeBadRequestError(
-                    f"Model alias '{target_alias}' is not registered in NativeUnifiedRouter",
+                    f"Model alias '{target_alias}' is not configured in router model_list",
                     status_code=400,
                     provider="openai",
                     error_code="unknown_router_alias",
@@ -941,21 +685,6 @@ class NativeUnifiedRouter:
                 params=req_kwargs,
             )
             if isinstance(resolved, Unsupported):
-                if (
-                    self._fallback_transport is not None
-                    and resolved.reason not in _HARD_CONFIG_ERROR_REASONS
-                ):
-                    _sync_shared_pricing_to_transport(self._fallback_transport)
-                    return _tag_response_transport_engine(
-                        self._fallback_transport.completion(
-                            model=target_alias,
-                            messages=messages,
-                            stream=stream,
-                            num_retries=effective_retries,
-                            **req_kwargs,
-                        ),
-                        "litellm",
-                    )
                 raise NativeConfigError(
                     resolved.detail,
                     status_code=400,
@@ -1012,7 +741,7 @@ class NativeUnifiedRouter:
 
 
 class NativeUnifiedTransport:
-    """Unified 4-protocol native ``httpx`` transport implementing ``LLMTransport``."""
+    """Unified native 4-protocol ``httpx`` transport implementing ``LLMTransport``."""
 
     transport_engine: str = "native"
 
@@ -1020,34 +749,23 @@ class NativeUnifiedTransport:
         self,
         *,
         http_transport: Optional[Any] = None,
-        fallback_transport: Optional[LLMTransport] = None,
         clock: Callable[[], float] = time.monotonic,
         now_wall: Optional[Callable[[], float]] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
         default_timeout: float = 120.0,
     ) -> None:
         self._http_transport = http_transport
-        self._fallback_transport = fallback_transport
         self._clock = clock
         self._now_wall = now_wall
         self._sleep_fn = sleep_fn
         self._default_timeout = float(default_timeout)
 
     def completion(self, **kwargs: Any) -> Any:
-        """Dispatch single completion via native HTTPX or ``fallback_transport`` (in ``auto``)."""
+        """Dispatch a single completion through the native HTTPX + SSE engine."""
         model = str(kwargs.get("model") or "").strip()
         resolved = resolve_deployment(model, deployment_id=f"direct:{model}", alias=model, params=kwargs)
 
         if isinstance(resolved, Unsupported):
-            if (
-                self._fallback_transport is not None
-                and resolved.reason not in _HARD_CONFIG_ERROR_REASONS
-            ):
-                _sync_shared_pricing_to_transport(self._fallback_transport)
-                return _tag_response_transport_engine(
-                    self._fallback_transport.completion(**kwargs),
-                    "litellm",
-                )
             raise NativeConfigError(
                 resolved.detail,
                 status_code=400,
@@ -1063,9 +781,10 @@ class NativeUnifiedTransport:
         call_kwargs.pop("model", None)
         _, caller_client_base, caller_http = extract_client_overrides(call_kwargs)
         caller_client_origin = url_origin(caller_client_base) if caller_client_base else None
+        disable_env = bool(call_kwargs.get("_dsa_disable_env_expansion"))
         raw_caller_base = (
-            resolve_env_reference(call_kwargs.get("base_url"))
-            or resolve_env_reference(call_kwargs.get("api_base"))
+            (call_kwargs.get("base_url") if disable_env else resolve_env_reference(call_kwargs.get("base_url")))
+            or (call_kwargs.get("api_base") if disable_env else resolve_env_reference(call_kwargs.get("api_base")))
             or caller_client_base
         )
         caller_header_origin = url_origin(str(raw_caller_base)) if raw_caller_base else None
@@ -1128,14 +847,13 @@ class NativeUnifiedTransport:
         )
 
     def create_router(self, model_list: List[Dict[str, Any]], **kwargs: Any) -> Any:
-        """Create a pooled :class:`NativeUnifiedRouter` with per-alias hybrid routing in ``auto``."""
+        """Create a pooled :class:`NativeUnifiedRouter`."""
         router_kwargs = dict(kwargs)
         timeout = float(router_kwargs.pop("timeout", None) or self._default_timeout)
         num_retries = int(router_kwargs.pop("num_retries", 2))
         cooldown_time = float(router_kwargs.pop("cooldown_time", 30.0))
         return NativeUnifiedRouter(
             model_list=model_list,
-            fallback_transport=self._fallback_transport,
             http_transport=self._http_transport,
             timeout=timeout,
             num_retries=num_retries,
@@ -1151,14 +869,8 @@ class NativeUnifiedTransport:
 
     def register_model(self, model_cost: Mapping[str, Any]) -> None:
         if isinstance(model_cost, Mapping):
-            new_entries = dict(model_cost)
             with _SHARED_MODEL_COSTS_LOCK:
-                _SHARED_MODEL_COSTS.update(new_entries)
-            # P1-14: Propagate later registrations to any already-materialized fallback transports.
-            for fb in list(_MATERIALIZED_FALLBACK_TRANSPORTS):
-                _sync_shared_pricing_to_transport(fb, new_entries)
-            if self._fallback_transport is not None and "litellm" in sys.modules:
-                _sync_shared_pricing_to_transport(self._fallback_transport, new_entries)
+                _SHARED_MODEL_COSTS.update(dict(model_cost))
 
     def get_model_cost(self) -> Dict[str, Any]:
         with _SHARED_MODEL_COSTS_LOCK:
@@ -1169,8 +881,6 @@ class NativeUnifiedTransport:
         return estimate_tokens_fallback(text)
 
     def get_model_providers(self) -> frozenset[str]:
-        # R9: Static canonical LiteLLM provider registry, identical across transport modes
-        # and free of org prefixes (qwen/glm/zhipu/ark/siliconflow/google/claude).
         return CANONICAL_LITELLM_PROVIDERS
 
     def disable_streaming_logging(self) -> None:
@@ -1180,30 +890,20 @@ class NativeUnifiedTransport:
         return None
 
     def resolve_exception(self, name: str) -> type[BaseException]:
-        if name in _NATIVE_EXCEPTION_MAP:
-            return _NATIVE_EXCEPTION_MAP[name]
-        if self._fallback_transport is not None and "litellm" in sys.modules:
-            return self._fallback_transport.resolve_exception(name)
-        return NativeAPIError
+        return _NATIVE_EXCEPTION_MAP.get(name, NativeAPIError)
 
 
 def create_native_transport(
     *,
     http_transport: Optional[Any] = None,
-    fallback_transport: Optional[LLMTransport] = None,
-    fallback_to_litellm: bool = True,
     clock: Callable[[], float] = time.monotonic,
     now_wall: Optional[Callable[[], float]] = None,
     sleep_fn: Optional[Callable[[float], None]] = None,
     default_timeout: float = 120.0,
 ) -> LLMTransport:
-    """Create the unified 4-protocol native HTTPX transport (OpenAI/Anthropic/Gemini)."""
-    resolved_fallback = fallback_transport
-    if resolved_fallback is None and fallback_to_litellm:
-        resolved_fallback = LiteLLMTransport()
+    """Create the unified native 4-protocol HTTPX transport."""
     return NativeUnifiedTransport(
         http_transport=http_transport,
-        fallback_transport=resolved_fallback,
         clock=clock,
         now_wall=now_wall,
         sleep_fn=sleep_fn,
@@ -1212,7 +912,7 @@ def create_native_transport(
 
 
 # ============================================================
-# Mode Resolution, Transport Registry & Lifecycle Cache
+# Transport Registry & Lifecycle Cache
 # ============================================================
 
 _ACTIVE_TRANSPORT: ContextVar[Optional[LLMTransport]] = ContextVar(
@@ -1220,7 +920,8 @@ _ACTIVE_TRANSPORT: ContextVar[Optional[LLMTransport]] = ContextVar(
     default=None,
 )
 _DEFAULT_TRANSPORT: Optional[LLMTransport] = None
-_CACHED_TRANSPORTS: Dict[str, LLMTransport] = {}
+_NATIVE_SINGLETON_LOCK = threading.Lock()
+_NATIVE_SINGLETON: Optional[LLMTransport] = None
 
 
 def resolve_llm_transport_mode(
@@ -1228,43 +929,34 @@ def resolve_llm_transport_mode(
     *,
     config: Optional[Any] = None,
 ) -> str:
-    """Single source of truth resolving ``LLM_TRANSPORT_MODE`` -> ``litellm`` | ``auto`` | ``native``."""
-    candidate: Optional[str] = raw
+    """Deprecated compatibility helper: warns once per process if legacy ``LLM_TRANSPORT_MODE`` is set and returns ``native``."""
+    candidate: Optional[Any] = raw
+    if candidate is None and config is not None:
+        cfg_mode = getattr(config, "llm_transport_mode", None)
+        cfg_cleaned = str(cfg_mode or "").strip().lower()
+        if cfg_cleaned and cfg_cleaned not in {"native", "native_only", "httpx", "native_httpx"}:
+            candidate = cfg_mode
     if candidate is None:
-        env_val = os.getenv("LLM_TRANSPORT_MODE")
-        if env_val is not None and env_val.strip():
-            candidate = env_val
-        elif config is not None:
-            cfg_mode = getattr(config, "llm_transport_mode", None)
-            if cfg_mode is not None and str(cfg_mode).strip():
-                candidate = str(cfg_mode)
-
+        candidate = os.getenv("LLM_TRANSPORT_MODE")
     cleaned = str(candidate or "").strip().lower()
-    if not cleaned or cleaned == "litellm":
-        return "litellm"
-    if cleaned in {"auto", "native_httpx", "hybrid"}:
-        return "auto"
-    if cleaned in {"native", "native_only", "httpx"}:
-        return "native"
-    logger.warning(
-        "[LLMTransport] Unsupported LLM_TRANSPORT_MODE=%r; falling back to 'litellm'",
-        candidate,
-    )
-    return "litellm"
+    if cleaned and cleaned not in {"native", "native_only", "httpx", "native_httpx"}:
+        with _WARNED_DEPRECATED_MODES_LOCK:
+            if not _WARNED_DEPRECATED_MODES:
+                _WARNED_DEPRECATED_MODES.add(cleaned)
+                logger.warning(
+                    "[LLMTransport] LLM_TRANSPORT_MODE=%r is deprecated and ignored; "
+                    "native HTTPX transport is always used",
+                    candidate,
+                )
+    return "native"
 
 
-def _get_transport_for_mode(mode: str) -> LLMTransport:
-    cached = _CACHED_TRANSPORTS.get(mode)
-    if cached is not None:
-        return cached
-    if mode == "native":
-        instance: LLMTransport = create_native_transport(fallback_to_litellm=False)
-    elif mode == "auto":
-        instance = create_native_transport(fallback_to_litellm=True)
-    else:
-        instance = LiteLLMTransport()
-    _CACHED_TRANSPORTS[mode] = instance
-    return instance
+def _get_native_singleton() -> LLMTransport:
+    global _NATIVE_SINGLETON
+    with _NATIVE_SINGLETON_LOCK:
+        if _NATIVE_SINGLETON is None:
+            _NATIVE_SINGLETON = create_native_transport()
+        return _NATIVE_SINGLETON
 
 
 def get_transport_override() -> Optional[LLMTransport]:
@@ -1280,18 +972,18 @@ def set_default_transport(transport: Optional[LLMTransport]) -> None:
 
 
 def reset_transport_cache() -> None:
-    """Close pooled HTTPX clients and clear cached transports, provider, and pricing caches."""
+    """Close pooled HTTPX clients and clear cached transports, cloud auth, and pricing caches."""
+    global _NATIVE_SINGLETON
     close_pooled_clients()
-    _CACHED_TRANSPORTS.clear()
-    _MATERIALIZED_FALLBACK_TRANSPORTS.clear()
+    for provider in ("vertex", "azure"):
+        auth_module = sys.modules.get(f"src.llm.{provider}_auth")
+        reset_auth = getattr(auth_module, f"reset_{provider}_auth_cache", None)
+        if callable(reset_auth):
+            reset_auth()
+    with _NATIVE_SINGLETON_LOCK:
+        _NATIVE_SINGLETON = None
     with _SHARED_MODEL_COSTS_LOCK:
         _SHARED_MODEL_COSTS.clear()
-    config_mod = sys.modules.get("src.config")
-    if config_mod is not None:
-        provider_getter = getattr(config_mod, "get_litellm_model_providers", None)
-        cache_clear = getattr(provider_getter, "cache_clear", None)
-        if callable(cache_clear):
-            cache_clear()
     adapter_mod = sys.modules.get("src.agent.llm_adapter")
     if adapter_mod is not None:
         registered = getattr(adapter_mod, "_FALLBACK_MODEL_PRICING_REGISTERED", None)
@@ -1300,23 +992,23 @@ def reset_transport_cache() -> None:
 
 
 def get_transport_for_config(config: Optional[Any] = None) -> LLMTransport:
-    """Return active override, process-wide default, or mode-resolved transport for ``config``."""
+    """Return active override, process-wide default, or the native HTTPX transport."""
     active = _ACTIVE_TRANSPORT.get()
     if active is not None:
         return active
     if _DEFAULT_TRANSPORT is not None:
         return _DEFAULT_TRANSPORT
-    mode = resolve_llm_transport_mode(config=config)
-    return _get_transport_for_mode(mode)
+    resolve_llm_transport_mode(config=config)
+    return _get_native_singleton()
 
 
 def get_transport() -> LLMTransport:
-    """Return the active context-scoped, process-wide, or mode-resolved transport."""
+    """Return the active context-scoped, process-wide, or native HTTPX transport."""
     return get_transport_for_config(None)
 
 
 def is_native_transport_active(config: Optional[Any] = None) -> bool:
-    """Return True when the effective transport executes via native HTTPX instead of LiteLLM."""
+    """Return True when the effective transport executes via native HTTPX."""
     return isinstance(get_transport_for_config(config), NativeUnifiedTransport)
 
 
@@ -1326,21 +1018,21 @@ def get_transport_engine_label(
     transport: Optional[LLMTransport] = None,
     config: Optional[Any] = None,
 ) -> str:
-    """Return the actual transport engine label (``native`` or ``litellm``) for telemetry/audit."""
+    """Return the transport engine telemetry label (always ``native`` for built-in execution)."""
     if response is not None:
         hidden = getattr(response, "_hidden_params", None)
         if isinstance(hidden, Mapping):
             engine = str(hidden.get("transport_engine") or "").strip().lower()
-            if engine in {"native", "litellm"}:
+            if engine:
                 return engine
         direct_engine = str(getattr(response, "transport_engine", "") or "").strip().lower()
-        if direct_engine in {"native", "litellm"}:
+        if direct_engine:
             return direct_engine
     active = transport or get_transport_for_config(config)
     engine_attr = str(getattr(active, "transport_engine", "") or "").strip().lower()
-    if engine_attr in {"native", "litellm"}:
+    if engine_attr:
         return engine_attr
-    return "native" if isinstance(active, NativeUnifiedTransport) else "litellm"
+    return "native"
 
 
 @contextmanager
@@ -1356,12 +1048,11 @@ def use_transport(transport: Optional[LLMTransport]) -> Iterator[Optional[LLMTra
 def dispatch_completion(
     *,
     router: Optional[Any] = None,
-    compat_proxy: Optional[Any] = None,
     transport: Optional[LLMTransport] = None,
     config: Optional[Any] = None,
     **kwargs: Any,
 ) -> Any:
-    """Dispatch a completion call through a router, active transport, or legacy mock."""
+    """Dispatch a completion call through a router or active native transport."""
     if router is not None:
         if not getattr(router, "_dsa_accepts_transport_metadata", False):
             if "api_surface" in kwargs or "wire_protocol" in kwargs:
@@ -1370,7 +1061,7 @@ def dispatch_completion(
                     kwargs.get("model"),
                     kwargs.get("api_surface"),
                 )
-            router_kwargs = _strip_internal_litellm_kwargs(kwargs)
+            router_kwargs = _strip_internal_router_kwargs(kwargs)
             router_kwargs.pop("api_surface", None)
             return router.completion(**router_kwargs)
         return router.completion(**kwargs)
@@ -1379,11 +1070,6 @@ def dispatch_completion(
     override = get_transport_override()
     if override is not None:
         return override.completion(**kwargs)
-    patched_completion = (
-        getattr(compat_proxy, "completion", None) if compat_proxy is not None else None
-    )
-    if callable(patched_completion):
-        return patched_completion(**kwargs)
     return get_transport_for_config(config).completion(**kwargs)
 
 
@@ -1395,7 +1081,7 @@ def create_router(
     config: Optional[Any] = None,
     **kwargs: Any,
 ) -> Any:
-    """Create a multi-deployment router through the active transport or legacy patch."""
+    """Create a multi-deployment router through the active transport or test factory."""
     if transport is not None:
         return transport.create_router(model_list, **kwargs)
     override = get_transport_override()
@@ -1406,44 +1092,28 @@ def create_router(
     return get_transport_for_config(config).create_router(model_list, **kwargs)
 
 
-def can_register_model(*, compat_proxy: Optional[Any] = None) -> bool:
+def can_register_model() -> bool:
     """Return whether dynamic model pricing registration is available."""
     override = get_transport_override()
     if override is not None:
         return override.can_register_model()
-    if compat_proxy is not None and callable(getattr(compat_proxy, "register_model", None)):
-        return True
     return get_transport().can_register_model()
 
 
-def register_model(
-    model_cost: Mapping[str, Any],
-    *,
-    compat_proxy: Optional[Any] = None,
-) -> None:
-    """Register dynamic model pricing metadata via the active transport or compat patch."""
+def register_model(model_cost: Mapping[str, Any]) -> None:
+    """Register dynamic model pricing metadata via the active transport."""
     override = get_transport_override()
     if override is not None:
         override.register_model(dict(model_cost))
         return
-    patched_register = (
-        getattr(compat_proxy, "register_model", None) if compat_proxy is not None else None
-    )
-    if callable(patched_register):
-        patched_register(dict(model_cost))
-        return
     get_transport().register_model(dict(model_cost))
 
 
-def get_model_cost(*, compat_proxy: Optional[Any] = None) -> Dict[str, Any]:
-    """Return the active model cost registry via the active transport or compat patch."""
+def get_model_cost() -> Dict[str, Any]:
+    """Return the active model cost registry via the active transport."""
     override = get_transport_override()
     if override is not None:
         return override.get_model_cost()
-    if compat_proxy is not None:
-        patched_cost_map = getattr(compat_proxy, "model_cost", None)
-        if isinstance(patched_cost_map, dict):
-            return patched_cost_map
     return get_transport().get_model_cost()
 
 
@@ -1469,23 +1139,13 @@ def estimate_tokens(
 
 
 def get_model_providers(*, transport: Optional[LLMTransport] = None) -> frozenset[str]:
-    """Return provider routing prefixes exposed by the active transport."""
+    """Return recognized provider routing prefixes exposed by the active transport."""
     active = transport or get_transport()
     return active.get_model_providers()
 
 
-def silence_litellm_logs(*, transport: Optional[LLMTransport] = None) -> None:
-    """Suppress verbose transport logs through the active transport."""
-    active = transport or get_transport()
-    active.silence_logs()
-
-
-def resolve_exception_types(
-    name: str,
-    *,
-    compat_proxy: Optional[Any] = None,
-) -> Tuple[type[BaseException], ...]:
-    """Return all catchable exception classes for ``name`` across active and compat transports."""
+def resolve_exception_types(name: str) -> Tuple[type[BaseException], ...]:
+    """Return catchable native exception classes for ``name``."""
     classes: List[type[BaseException]] = []
 
     def _add(candidate: Any) -> None:
@@ -1500,22 +1160,14 @@ def resolve_exception_types(
     if override is not None:
         _add(override.resolve_exception(name))
 
-    if compat_proxy is not None:
-        _add(getattr(compat_proxy, name, None))
-
     active = get_transport()
     if override is None:
         _add(active.resolve_exception(name))
 
-    # Always include native exception mapping when active transport is native/auto.
-    if isinstance(active, NativeUnifiedTransport) and name in _NATIVE_EXCEPTION_MAP:
+    if name in _NATIVE_EXCEPTION_MAP:
         _add(_NATIVE_EXCEPTION_MAP[name])
 
-    loaded_litellm = sys.modules.get("litellm")
-    if loaded_litellm is not None and not isinstance(active, LiteLLMTransport):
-        _add(getattr(loaded_litellm, name, None))
-
     if not classes:
-        _add(_NATIVE_EXCEPTION_MAP.get(name) or _build_synthetic_exception(name))
+        _add(NativeAPIError)
 
     return tuple(classes)

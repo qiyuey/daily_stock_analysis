@@ -128,6 +128,8 @@ _FILTERED_KWARGS = frozenset(
         "_dsa_force_max_tokens",
         "_dsa_disable_stream_options",
         "_dsa_disable_response_format",
+        "_dsa_omit_params",
+        "_dsa_requested_temperature",
     }
 )
 
@@ -151,6 +153,10 @@ def _merge_request_defaults(
             merged[k] = v
     if kwargs.get("_dsa_disable_response_format"):
         merged.pop("response_format", None)
+    omit_params = kwargs.get("_dsa_omit_params")
+    if isinstance(omit_params, (tuple, list, set, frozenset)):
+        for param in omit_params:
+            merged.pop(str(param), None)
     return merged
 
 
@@ -728,7 +734,11 @@ def build_gemini_payload(
         gen_cfg["thinkingConfig"] = copy.deepcopy(dict(kwargs["thinking_config"]))
     elif "thinkingConfig" not in gen_cfg and kwargs.get("reasoning_effort") is not None:
         effort = str(kwargs["reasoning_effort"]).strip().lower()
-        if effort in _GEMINI_REASONING_EFFORT_BUDGETS:
+        if wire_model.lower() in {"gemini-4-hydrogen", "gemini-4-neon"}:
+            level = {"none": "low", "off": "low", "disabled": "low", "minimal": "low", "max": "xhigh"}.get(effort, effort)
+            if level in {"low", "medium", "high", "xhigh"}:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": level.upper()}
+        elif effort in _GEMINI_REASONING_EFFORT_BUDGETS:
             budget = _GEMINI_REASONING_EFFORT_BUDGETS[effort]
             # P2: Gemini 2.5 Pro cannot disable thinking (thinkingBudget=0 returns HTTP 400).
             if budget == 0 and "gemini-2.5-pro" in str(wire_model or "").lower():
@@ -1377,27 +1387,46 @@ def prepare_gemini_request(
     *,
     default_timeout: float = 120.0,
 ) -> PreparedRequest:
-    """Build Gemini REST URL, ``x-goog-api-key`` headers, JSON body, and timeout."""
-    url = resolve_gemini_endpoint_url(entry.api_base, entry.wire_model, stream=stream)
+    """Build Gemini REST URL, auth headers (``x-goog-api-key`` or Vertex ADC Bearer), JSON body, and timeout."""
+    url = resolve_gemini_endpoint_url(entry.endpoint_url or entry.api_base, entry.wire_model, stream=stream)
     headers: Dict[str, str] = {"Content-Type": "application/json"}
     skip_sensitive = bool(kwargs.get("_dsa_skip_sensitive_caller_headers"))
+    disable_env_expansion = bool(kwargs.get("_dsa_disable_env_expansion"))
     merge_header_overrides(headers, {"extra_headers": entry.extra_headers})
     merge_header_overrides(
         headers,
         kwargs,
-        resolve_env_fn=resolve_env_reference,
+        resolve_env_fn=None if disable_env_expansion else resolve_env_reference,
         safe_allowlist_only=skip_sensitive,
     )
 
-    query_keys = {k.lower() for k, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
-    api_key = entry.api_key or (None if skip_sensitive else kwargs.get("api_key"))
-    if (
-        api_key
-        and "key" not in query_keys
-        and not has_header_case_insensitive(headers, "x-goog-api-key")
-        and not has_header_case_insensitive(headers, "authorization")
-    ):
-        headers["x-goog-api-key"] = str(api_key)
+    req_timeout = kwargs.get("timeout")
+    if req_timeout is None:
+        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
+    auth_timeout = kwargs.get("_dsa_auth_timeout")
+    if auth_timeout is None and isinstance(req_timeout, (int, float)):
+        auth_timeout = float(req_timeout)
+
+    if entry.auth_mode == "vertex_adc":
+        if not has_header_case_insensitive(headers, "authorization"):
+            from src.llm.vertex_auth import apply_vertex_adc_auth
+
+            apply_vertex_adc_auth(
+                headers,
+                url=url,
+                vertex_credentials=entry.vertex_credentials,
+                timeout=auth_timeout,
+            )
+    else:
+        query_keys = {k.lower() for k, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
+        api_key = entry.api_key or (None if skip_sensitive else kwargs.get("api_key"))
+        if (
+            api_key
+            and "key" not in query_keys
+            and not has_header_case_insensitive(headers, "x-goog-api-key")
+            and not has_header_case_insensitive(headers, "authorization")
+        ):
+            headers["x-goog-api-key"] = str(api_key)
 
     effective_kwargs = _merge_request_defaults(entry, kwargs)
     payload = build_gemini_payload(
@@ -1407,7 +1436,4 @@ def prepare_gemini_request(
         deployment_extra_body=entry.extra_body,
         **effective_kwargs,
     )
-    req_timeout = kwargs.get("timeout")
-    if req_timeout is None:
-        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
     return url, headers, payload, req_timeout

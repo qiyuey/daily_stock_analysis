@@ -11,6 +11,22 @@
 - Desktop backend 默认随 `requirements.txt` 安装并冻结 `futu-api==10.8.6808`；Windows/macOS 构建脚本会在源码环境和 PyInstaller 产物中分别执行 `import futu`，防止发布包只安装但未携带 SDK。
 - 筹码分布依赖的 `py_mini_racer` 按构建环境实际安装版本完整收集 Python 模块、原生库和运行数据；不跨版本手工拼接 DLL、ICU 或 snapshot 文件。Windows/macOS 明确要求 `mini-racer>=0.13.2`，避免旧版冻结加载器从 bundle 根目录寻找原生库、与包目录收集布局不一致；Linux 继续沿用 AkShare 原有依赖。Windows/macOS 构建脚本会在源码环境和冻结后的后端中执行 `MiniRacer().eval('1 + 1')`，原生库缺失或版本不匹配会阻断打包。仅成功 `import py_mini_racer` 不足以验收；这一离线检查不代表在线东财接口一定可用。
 - 报告“分享”按钮使用 Electron 自带的隐藏 Chromium 窗口渲染本地后端输出的受限 HTML，并保存为 PNG；桌面安装包无需额外携带 `wkhtmltoimage`、`markdown-to-file` 或 Playwright 浏览器。
+- 启动加载页（`apps/dsa-desktop/renderer/loading.html`）按系统语言展示中英双语启动进度；若本地后端启动超时或失败，页面直接提供**重试启动**、**打开日志目录**与**复制脱敏诊断信息**按钮，方便排查和提交 Issue。
+
+## macOS 一键安装（推荐）
+
+由于当前 macOS DMG 尚未接入 Apple Developer 公证，通过浏览器直接下载 DMG 会被 macOS 写入 `com.apple.quarantine` 隔离属性并弹出拦截提示。在“终端”执行官方安装脚本通过 `curl` 直接下载官方 GitHub Release，可**自动识别 Apple 芯片（`arm64`，含 Rosetta 2 终端识别）或 Intel（`x64`）**、**强制校验 SHA-256（优先 `SHA256SUMS.txt`，旧版如 `v3.35.0` 无独立清单时自动回退校验 GitHub Release API 官方 `sha256:` 摘要）**、在替换旧 `.app` 前自动保留旧包内尚未迁移的 `.env` 与数据库到 macOS 用户数据目录（保留已有数据），并通过安装目录互斥锁与中断回滚安全安装到 `/Applications`（不触发浏览器下载隔离）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ZhuLinsen/daily_stock_analysis/main/scripts/install-macos.sh | bash
+```
+
+常用参数（通过 `bash -s --` 传入）：
+
+- 指定版本：`curl -fsSL https://raw.githubusercontent.com/ZhuLinsen/daily_stock_analysis/main/scripts/install-macos.sh | bash -s -- --version v3.36.0`
+- 安装到当前用户目录（无 `/Applications` 写权限时）：`... | bash -s -- --dir "$HOME/Applications"`
+- 仅查看解析后的架构、版本与下载地址（不下载不写入）：`... | bash -s -- --dry-run`
+- 安装后不自动启动：`... | bash -s -- --no-open`
 
 ## 本地开发
 
@@ -218,6 +234,8 @@ Get-FileHash .env,data\\stock_analysis.db,data\\stock_analysis.db-wal,data\\stoc
 
 说明：应用已在 Windows NSIS 安装版的“重启安装”前停止内置后端、备份安装目录旁上述运行时文件，并以静默模式运行更新安装器，目的是避免安装向导抢先覆盖仍在运行的桌面端进程，同时降低更新过程中文件丢失风险；若恢复失败，桌面端会显示更新安装错误并保留手动下载路径供回退处理。此次修复仅改动 Windows 更新安装链路与内置后端进程生命周期处理，不涉及设置保存语义、模型运行时清理策略或配置迁移行为。
 
+数据库恢复后，桌面端先将已用备份移出恢复入口，再清理备份文件；清理失败不会让旧备份在下次启动时重新覆盖数据库。若无法安全标记恢复已完成，应用会保留备份并暂停启动内置后端。请关闭占用备份目录的程序，再点启动错误页上的重试；不要先删除备份。
+
 ### 分步打包
 
 1) 构建 React UI
@@ -299,7 +317,9 @@ win-unpacked/
 - 如果当前页面还有未保存草稿，导入前会先提示确认，避免把本地草稿和已保存配置混在一起
 - Web 端默认 `ADMIN_AUTH_ENABLED=false` 时，设置页会展示按钮为禁用态并提示先启用管理员鉴权；桌面端不受该配置影响，仍可直接使用配置备份/恢复能力。
 
-> 建议：从旧版本升级的 macOS 用户仍可在升级前执行一次 `导出 .env` 作为保险；如果旧 `.app` 已经被整体替换，包内旧文件无法凭空恢复，只能通过备份导入。
+> 建议：从旧版本升级的 macOS 用户仍可在升级前执行一次 `导出 .env` 作为保险；如果一键安装在数据库迁移期间中断，请关闭桌面应用并重跑安装脚本。如果脚本提示存在中断遗留的安装锁，请确认先前的安装进程已经结束，再按提示清理锁目录。安装器会恢复仍在暂存的旧库，或在确认用户数据目录的目标库没有任何记录后用旧库恢复。如果目标库已有数据、无法确认是否为空，或存在孤立的 SQLite 伴生文件，安装器会停止并在错误信息中给出暂存快照的位置。两份数据都应保留，直到确认恢复方案。
+
+如果旧 `.app` 已经被整体替换，包内旧文件无法凭空恢复，只能通过备份导入。
 
 ### 设置页版本信息
 
@@ -347,7 +367,7 @@ PyInstaller 打包时缺少模块，需要在 Windows 与 macOS 后端构建脚�
 
 ### macOS 升级后配置迁移
 
-旧版本曾把运行时 `.env`、数据库和日志写在 `.app` 包内部。新版本改为使用 Electron 用户数据目录，并在旧 `.app` 包内文件仍可访问时做一次性迁移。迁移规则是“目标不存在才复制”，避免覆盖用户已经在新版本中保存的配置。
+旧版本曾把运行时 `.env`、数据库和日志写在 `.app` 包内部。新版本改为使用 Electron 用户数据目录，并在旧 `.app` 包内文件仍可访问时做一次性迁移。常规迁移只在目标文件不存在时复制，避免覆盖用户已经在新版本中保存的配置。
 
 如果旧 `.app` 已经被整体替换，旧包内 `.env` 无法由新版本自动恢复。此时可使用升级前导出的 `.env` 在 `系统设置 -> 配置备份` 中手动导入；完成一次迁移或重新配置后，后续版本会继续复用用户数据目录，不再随 `.app` 替换丢失。
 

@@ -305,7 +305,6 @@ def test_anthropic_two_turn_thinking_and_visible_text_replay_through_llm_tool_ad
 
     transport = create_native_transport(
         http_transport=httpx.MockTransport(_handler),
-        fallback_to_litellm=False,
     )
     cfg = Config(
         litellm_model="anthropic/claude-sonnet-4-6",
@@ -444,7 +443,6 @@ def test_gemini_two_turn_replay_thought_signature_block_reason_schema_and_extra_
 
     transport = create_native_transport(
         http_transport=httpx.MockTransport(_handler),
-        fallback_to_litellm=False,
     )
     cfg = Config(
         litellm_model="gemini/gemini-2.5-flash",
@@ -582,7 +580,7 @@ def test_all_protocols_in_band_errors_html_200_and_waf_403_classification() -> N
         del request
         return httpx.Response(200, headers={"content-type": "text/html"}, text="<!DOCTYPE html><html><body>Landing Page</body></html>")
 
-    transport = create_native_transport(http_transport=httpx.MockTransport(_html_handler), fallback_to_litellm=False)
+    transport = create_native_transport(http_transport=httpx.MockTransport(_html_handler))
     with pytest.raises(NativeBadRequestError, match="text/html"):
         transport.completion(
             model="openai/gpt-4o",
@@ -1469,3 +1467,31 @@ def test_round3_f7_f8_responses_sse_dedup_gemini_leading_text_and_jsonpath_escap
 
     with pytest.raises(NativeBadRequestError):
         _parse_json_path_tokens("$['\ud800']")
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-opus-5-5"])
+def test_claude_55_omits_sampling_and_uses_adaptive_thinking(model: str) -> None:
+    payload = build_anthropic_payload(
+        wire_model=model,
+        messages=[{"role": "user", "content": "Summarize this report"}],
+        temperature=0.7,
+        top_p=0.95,
+        reasoning_effort="low",
+        deployment_extra_body={"top_k": 40},
+        max_tokens=2048,
+    )
+
+    assert not {"temperature", "top_p", "top_k"} & payload.keys()
+    assert payload["thinking"] == {"type": "adaptive"}
+    assert payload["output_config"] == {"effort": "low"}
+    assert payload["max_tokens"] == 2048
+
+
+def test_gemini_hydrogen_uses_thinking_level() -> None:
+    payload = build_gemini_payload(
+        wire_model="gemini-4-hydrogen",
+        messages=[{"role": "user", "content": "Summarize this report"}],
+        reasoning_effort="low",
+    )
+
+    assert payload["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}

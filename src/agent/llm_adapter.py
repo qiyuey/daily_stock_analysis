@@ -18,7 +18,6 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from src.llm.transport import (
     NativeConfigError,
     can_register_model,
-    create_litellm_compat_proxy,
     create_router,
     dispatch_completion,
     get_model_cost,
@@ -53,7 +52,11 @@ from src.llm.backend_registry import (
     resolve_agent_generation_backend_id,
 )
 from src.llm.generation_backend import GenerationError, GenerationErrorCode
-from src.llm.generation_params import apply_litellm_generation_params, resolve_litellm_wire_model
+from src.llm.generation_params import (
+    apply_litellm_generation_params,
+    resolve_anthropic_max_tokens_for_route,
+    resolve_litellm_wire_model,
+)
 from src.llm.usage import attach_message_hmacs, extract_usage_payload, normalize_litellm_usage
 from src.llm.provider_cache import (
     build_provider_cache_route_context,
@@ -63,18 +66,12 @@ from src.llm.provider_cache import (
 )
 
 logger = logging.getLogger(__name__)
-
-# 本项目不注册 LiteLLM success callback，用量从响应自身统计。LiteLLM 默认会为每个
-# streaming chunk 向全局线程池提交一次 asyncio.run() 日志任务；Windows 上每次都会新建
-# Proactor 事件循环和回环 socketpair，长报告产生数千次，既耗 CPU，又会让线程池卡在
-# socketpair 的 accept() 上，导致 CLI 打印「程序执行完成」后进程无法退出。
-litellm = create_litellm_compat_proxy(disable_streaming_logging=True)
 Router = create_router
 
 
 def _resolve_litellm_exception(name: str) -> Tuple[type[BaseException], ...]:
-    """Return catchable exception classes across active and compatibility transports."""
-    return resolve_exception_types(name, compat_proxy=litellm)
+    """Return catchable native exception classes for the given error name."""
+    return resolve_exception_types(name)
 
 
 # ============================================================
@@ -100,8 +97,9 @@ class LLMResponse:
     provider_blocks: List[Dict[str, Any]] = field(default_factory=list)  # Opaque provider content blocks (e.g. Claude thinking/redacted_thinking)
     usage: Dict[str, Any] = field(default_factory=dict)       # token usage info
     provider: str = ""                     # which provider handled this call
-    model: str = ""                        # full model name used (e.g. gemini/gemini-3.6-flash), for report meta
+    model: str = ""                        # full model name used (e.g. gemini/gemini-4-hydrogen), for report meta
     raw: Any = None                        # raw provider response for debugging
+    finish_reason: Optional[str] = None    # normalized stop/finish reason (e.g. "stop", "tool_calls", "length")
 
 
 # Models that auto-return reasoning_content; do NOT send extra_body (may cause 400).
@@ -478,7 +476,7 @@ class LLMToolAdapter:
         """
         for model_name, pricing in _CUSTOM_MODEL_PRICING.items():
             try:
-                register_model({model_name: pricing}, compat_proxy=litellm)
+                register_model({model_name: pricing})
                 logger.debug(f"Registered custom pricing for {model_name}")
             except Exception as e:
                 logger.debug(f"Model {model_name} may already be registered or pricing error: {e}")
@@ -600,7 +598,7 @@ class LLMToolAdapter:
                 )
             except NativeConfigError as exc:
                 self._backend_error = GenerationError(
-                    error_code=GenerationErrorCode.CAPABILITY_UNSUPPORTED,
+                    error_code=GenerationErrorCode.BACKEND_NOT_CONFIGURED,
                     stage="generation",
                     retryable=False,
                     fallbackable=False,
@@ -658,7 +656,7 @@ class LLMToolAdapter:
                 )
             except NativeConfigError as exc:
                 self._backend_error = GenerationError(
-                    error_code=GenerationErrorCode.CAPABILITY_UNSUPPORTED,
+                    error_code=GenerationErrorCode.BACKEND_NOT_CONFIGURED,
                     stage="generation",
                     retryable=False,
                     fallbackable=False,
@@ -752,9 +750,13 @@ class LLMToolAdapter:
         """Shared completion path for both tool and text-only calls."""
         config = self._config
         if self._backend_error is not None:
+            detail_msg = ""
+            if isinstance(self._backend_error.details, dict):
+                detail_msg = str(self._backend_error.details.get("message") or "").strip()
             error_msg = (
-                "Agent generation backend configuration error: "
-                f"{self._backend_error.message}"
+                f"Agent generation backend configuration error: {detail_msg}"
+                if detail_msg
+                else f"Agent generation backend configuration error: {self._backend_error.message}"
             )
             logger.error(error_msg)
             return LLMResponse(content=error_msg, provider="error")
@@ -885,6 +887,15 @@ class LLMToolAdapter:
             merged_extra = merge_thinking_extra_body(call_kwargs, extra)
             if merged_extra is not None:
                 call_kwargs["extra_body"] = merged_extra
+        anthropic_max_tokens = resolve_anthropic_max_tokens_for_route(
+            model,
+            self._config,
+            model_list=recovery_model_list,
+            call_kwargs=call_kwargs,
+            requested_max_tokens=max_tokens,
+        )
+        if anthropic_max_tokens is not None:
+            call_kwargs["max_tokens"] = anthropic_max_tokens
         call_kwargs = apply_litellm_generation_params(
             call_kwargs,
             model,
@@ -935,7 +946,7 @@ class LLMToolAdapter:
             # providers like groq/ or bedrock/ that are not in the Router
             # model_list even when channel mode is active)
             response = call_litellm_with_param_recovery(
-                lambda kwargs: dispatch_completion(compat_proxy=litellm, config=self._config, **kwargs),
+                lambda kwargs: dispatch_completion(config=self._config, **kwargs),
                 model=model,
                 call_kwargs=call_kwargs,
                 model_list=recovery_model_list,
@@ -1070,6 +1081,12 @@ class LLMToolAdapter:
     ) -> LLMResponse:
         """Parse litellm OpenAI-compatible response into LLMResponse."""
         choice = response.choices[0]
+        raw_finish_reason = getattr(choice, "finish_reason", None)
+        finish_reason = (
+            raw_finish_reason.strip()
+            if isinstance(raw_finish_reason, str) and raw_finish_reason.strip()
+            else None
+        )
         tool_calls: List[ToolCall] = []
 
         provider_blocks, provider_text = _extract_provider_blocks(choice)
@@ -1142,6 +1159,7 @@ class LLMToolAdapter:
             provider=provider_name,
             model=model,
             raw=response,
+            finish_reason=finish_reason,
         )
 
 
@@ -1149,9 +1167,9 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
     """Register zero-cost pricing for unknown OpenAI-compatible models."""
     if not models:
         return
-    if not can_register_model(compat_proxy=litellm):
+    if not can_register_model():
         return
-    cost_map = get_model_cost(compat_proxy=litellm)
+    cost_map = get_model_cost()
     for model in models:
         provider, wire_model = _split_provider_model(str(model))
         if provider != "openai":
@@ -1163,7 +1181,7 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
             if wire_model in cost_map:
                 continue
             try:
-                register_model({wire_model: dict(custom_pricing)}, compat_proxy=litellm)
+                register_model({wire_model: dict(custom_pricing)})
                 logger.debug("Registered custom pricing for %s", wire_model)
             except Exception as exc:
                 logger.debug(
@@ -1176,7 +1194,7 @@ def register_fallback_model_pricing(models: Iterable[str]) -> None:
         if wire_model in cost_map or wire_model in _FALLBACK_MODEL_PRICING_REGISTERED:
             continue
         try:
-            register_model({wire_model: dict(_FALLBACK_MODEL_PRICING)}, compat_proxy=litellm)
+            register_model({wire_model: dict(_FALLBACK_MODEL_PRICING)})
             _FALLBACK_MODEL_PRICING_REGISTERED.add(wire_model)
             logger.debug("Registered fallback pricing for %s", wire_model)
         except Exception as exc:

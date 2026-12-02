@@ -46,6 +46,7 @@ from src.llm.native_types import (
     NativeAuthenticationError,
     NativeBadRequestError,
     NativeCompletionResponse,
+    NativeConfigError,
     NativeConnectionError,
     NativeContentFilterError,
     NativeContextWindowExceededError,
@@ -300,6 +301,31 @@ def _is_fail_fast_error(exc: Exception) -> bool:
     )
 
 
+def _record_azure_preparation_failure(
+    entry: DeploymentSpec,
+    exc: NativeAPIError,
+    pool: Optional[DeploymentPool],
+    bad_auth_ids: set[str],
+    deadline: Optional[float],
+    clock: Callable[[], float],
+) -> bool:
+    """Record a deployment-local credential failure and return whether routing may continue."""
+    if pool is None or entry.auth_mode != "azure_default_credential":
+        return False
+    if isinstance(exc, NativeAuthenticationError) or (
+        isinstance(exc, NativeConfigError) and exc.error_code == "azure_auth_dependency_missing"
+    ):
+        bad_auth_ids.add(entry.deployment_id)
+        status_code = exc.status_code
+    elif isinstance(exc, NativeTimeoutError):
+        status_code = exc.status_code or 408
+    else:
+        return False
+    pool.mark_failure(entry.deployment_id, status_code=status_code)
+    logger.warning("[NativeLLM] Azure authentication failed for deployment %s: %s", entry.deployment_id, exc.error_code)
+    return deadline is None or clock() < deadline
+
+
 def _is_json_content_type(content_type: Optional[str]) -> bool:
     ct = str(content_type or "").split(";", 1)[0].strip().lower()
     return ct in {"application/json", "text/json"} or ct.endswith("+json")
@@ -437,17 +463,25 @@ def _entry_secrets(
     url: Optional[str] = None,
     headers: Optional[Mapping[str, Any]] = None,
 ) -> List[str]:
-    merged_headers: Dict[str, Any] = dict(entry.extra_headers)
+    submitted_extra_headers: Dict[str, Any] = dict(entry.extra_headers)
+    disable_env_expansion = bool(kwargs.get("_dsa_disable_env_expansion"))
     for key in ("extra_headers", "headers", "default_headers"):
         raw = kwargs.get(key)
         if isinstance(raw, Mapping):
-            merged_headers.update(resolve_headers_env(raw))
+            if disable_env_expansion:
+                for hk, hv in raw.items():
+                    if str(hk).strip() and hv is not None:
+                        submitted_extra_headers[str(hk).strip()] = str(hv)
+            else:
+                submitted_extra_headers.update(resolve_headers_env(raw))
+    merged_headers: Dict[str, Any] = dict(submitted_extra_headers)
     if isinstance(headers, Mapping):
         merged_headers.update(headers)
     return collect_secret_values(
         entry.api_key,
         kwargs.get("api_key"),
         headers=merged_headers,
+        extra_headers=submitted_extra_headers,
         url=url or entry.endpoint_url or entry.api_base,
     )
 
@@ -661,11 +695,29 @@ def execute_pooled_completion(
             attempt_kwargs: Dict[str, Any] = dict(kwargs)
             if restrict_cross_origin:
                 attempt_kwargs["_dsa_skip_sensitive_caller_headers"] = True
+            if remaining is not None:
+                attempt_kwargs["_dsa_auth_timeout"] = remaining
 
-            url, headers, payload, prepared_timeout = prepare_request_fn(
-                entry, messages, False, attempt_kwargs
-            )
+            try:
+                url, headers, payload, prepared_timeout = prepare_request_fn(
+                    entry, messages, False, attempt_kwargs
+                )
+            except NativeAPIError as exc:
+                if not _record_azure_preparation_failure(
+                    entry, exc, pool if using_pool else None, bad_auth_ids, deadline, clock
+                ):
+                    raise
+                last_error = exc
+                continue
             secrets = _entry_secrets(entry, attempt_kwargs, url=url, headers=headers)
+            if cancel_check is not None:
+                cancel_check()
+            remaining = _remaining_before_deadline(
+                deadline,
+                clock=clock,
+                provider=entry.provider,
+                secrets=secrets,
+            )
             attempt_timeout = build_attempt_httpx_timeout(
                 raw_timeout if raw_timeout is not None else prepared_timeout,
                 remaining,
@@ -1161,8 +1213,26 @@ def _open_stream_attempt(
     now_wall: Optional[Callable[[], float]],
 ) -> Tuple[Optional[Tuple[Any, httpx.Response, Iterator[bytes], Optional[_PooledClientEntry], List[str]]], Optional[Exception]]:
     """Open a single SSE stream attempt with bounded error/preamble reads and JSON/HTML 200 detection."""
-    url, headers, payload, prepared_timeout = prepare_request_fn(entry, messages, True, kwargs)
-    secrets = _entry_secrets(entry, kwargs, url=url, headers=headers)
+    stream_kwargs = dict(kwargs)
+    if remaining is not None:
+        stream_kwargs["_dsa_auth_timeout"] = remaining
+    try:
+        url, headers, payload, prepared_timeout = prepare_request_fn(entry, messages, True, stream_kwargs)
+    except NativeAPIError as exc:
+        if not _record_azure_preparation_failure(
+            entry, exc, pool if using_pool else None, bad_auth_ids, deadline, clock
+        ):
+            raise
+        return None, exc
+    secrets = _entry_secrets(entry, stream_kwargs, url=url, headers=headers)
+    if cancel_check is not None:
+        cancel_check()
+    remaining = _remaining_before_deadline(
+        deadline,
+        clock=clock,
+        provider=entry.provider,
+        secrets=secrets,
+    )
     attempt_timeout = build_attempt_httpx_timeout(
         raw_timeout if raw_timeout is not None else prepared_timeout,
         remaining,

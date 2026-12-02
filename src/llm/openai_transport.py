@@ -56,6 +56,11 @@ _CHAT_COMPLETIONS_OPTIONAL_KEYS = (
     "prompt_cache_retention",
     "store",
     "user",
+    "logit_bias",
+    "logprobs",
+    "top_logprobs",
+    "n",
+    "service_tier",
 )
 
 _FILTERED_REQUEST_KWARGS = frozenset(
@@ -82,6 +87,9 @@ _FILTERED_REQUEST_KWARGS = frozenset(
         "client",
         "_dsa_deadline_monotonic",
         "_dsa_skip_sensitive_caller_headers",
+        "_dsa_disable_env_expansion",
+        "_dsa_omit_params",
+        "_dsa_requested_temperature",
     }
 )
 
@@ -143,6 +151,10 @@ def _merge_request_defaults(
             merged[k] = v
     if kwargs.get("_dsa_disable_response_format"):
         merged.pop("response_format", None)
+    omit_params = kwargs.get("_dsa_omit_params")
+    if isinstance(omit_params, (tuple, list, set, frozenset)):
+        for param in omit_params:
+            merged.pop(str(param), None)
     return merged
 
 
@@ -295,6 +307,7 @@ def build_chat_completions_payload(
     deployment_extra_body: Optional[Mapping[str, Any]] = None,
     deployment_request_defaults: Optional[Mapping[str, Any]] = None,
     endpoint_url: str = "",
+    provider: str = "openai",
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Assemble an OpenAI Chat Completions JSON request body."""
@@ -391,6 +404,7 @@ def build_chat_completions_payload(
     elif (
         "max_tokens" in body
         and "max_completion_tokens" not in body
+        and provider not in {"azure", "azure_ai"}
         and _uses_max_completion_tokens(wire_model)
     ):
         body["max_completion_tokens"] = body.pop("max_tokens")
@@ -1339,26 +1353,89 @@ def prepare_openai_request(
     )
     headers: Dict[str, str] = {"Content-Type": "application/json"}
     restrict_cross_origin = bool(kwargs.get("_dsa_skip_sensitive_caller_headers"))
+    disable_env_expansion = bool(kwargs.get("_dsa_disable_env_expansion"))
     merge_header_overrides(headers, {"extra_headers": entry.extra_headers})
     merge_header_overrides(
         headers,
         kwargs,
-        resolve_env_fn=resolve_env_reference,
+        resolve_env_fn=None if disable_env_expansion else resolve_env_reference,
         safe_allowlist_only=restrict_cross_origin,
     )
 
+    req_timeout = kwargs.get("timeout")
+    if req_timeout is None:
+        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
+    auth_timeout = kwargs.get("_dsa_auth_timeout")
+    if auth_timeout is None and isinstance(req_timeout, (int, float)):
+        auth_timeout = float(req_timeout)
+
     api_key = entry.api_key or (None if restrict_cross_origin else kwargs.get("api_key"))
-    if api_key and not has_header_case_insensitive(headers, "authorization"):
-        headers["Authorization"] = f"Bearer {api_key}"
+    if entry.auth_mode == "vertex_adc":
+        if not has_header_case_insensitive(headers, "authorization"):
+            from src.llm.vertex_auth import apply_vertex_adc_auth
+
+            apply_vertex_adc_auth(
+                headers,
+                url=url,
+                vertex_credentials=entry.vertex_credentials,
+                timeout=auth_timeout,
+            )
+    elif entry.auth_mode in {"api_key", "azure_default_credential"}:
+        if entry.provider in {"azure", "azure_ai"} and has_header_case_insensitive(headers, "authorization"):
+            # P1-B: If a per-call Authorization header overrides an Azure api-key deployment,
+            # remove any stale api-key header so Azure never receives dual conflicting auth headers.
+            for existing_k in [k for k in list(headers.keys()) if k.lower() == "api-key"]:
+                headers.pop(existing_k, None)
+        elif (
+            api_key
+            and not has_header_case_insensitive(headers, "api-key")
+            and not has_header_case_insensitive(headers, "authorization")
+        ):
+            headers["api-key"] = str(api_key)
+        elif entry.auth_mode == "azure_default_credential" and not has_header_case_insensitive(headers, "api-key"):
+            from src.llm.azure_auth import apply_azure_default_credential
+
+            apply_azure_default_credential(headers, url=url, provider=entry.provider, timeout=auth_timeout)
+    elif entry.auth_mode == "bearer" and entry.provider in {"azure", "azure_ai"}:
+        # P0-3: Explicit Azure Entra Bearer token takes precedence and emits strictly ONE auth header.
+        if api_key and not has_header_case_insensitive(headers, "authorization"):
+            for existing_k in [k for k in list(headers.keys()) if k.lower() == "api-key"]:
+                headers.pop(existing_k, None)
+            headers["Authorization"] = f"Bearer {api_key}"
+        elif has_header_case_insensitive(headers, "authorization"):
+            for existing_k in [k for k in list(headers.keys()) if k.lower() == "api-key"]:
+                headers.pop(existing_k, None)
+    else:
+        if (
+            api_key
+            and not has_header_case_insensitive(headers, "authorization")
+            and not has_header_case_insensitive(headers, "api-key")
+        ):
+            headers["Authorization"] = f"Bearer {api_key}"
 
     caller_kwargs = _extract_caller_kwargs(kwargs)
+    omit_params = kwargs.get("_dsa_omit_params")
+    omit_set = (
+        {str(param) for param in omit_params}
+        if isinstance(omit_params, (tuple, list, set, frozenset))
+        else set()
+    )
+    effective_defaults = (
+        {
+            k: v
+            for k, v in entry.request_defaults.items()
+            if k not in omit_set
+        }
+        if omit_set and isinstance(entry.request_defaults, Mapping)
+        else entry.request_defaults
+    )
     if entry.protocol == "openai_responses":
         payload = build_responses_api_payload(
             wire_model=entry.wire_model,
             messages=messages,
             stream=stream,
             deployment_extra_body=entry.extra_body,
-            deployment_request_defaults=entry.request_defaults,
+            deployment_request_defaults=effective_defaults,
             **caller_kwargs,
         )
     else:
@@ -1367,14 +1444,14 @@ def prepare_openai_request(
             messages=messages,
             stream=stream,
             deployment_extra_body=entry.extra_body,
-            deployment_request_defaults=entry.request_defaults,
+            deployment_request_defaults=effective_defaults,
             endpoint_url=url,
+            provider=entry.provider or "openai",
             **caller_kwargs,
         )
+    for param in omit_set:
+        payload.pop(param, None)
 
-    req_timeout = kwargs.get("timeout")
-    if req_timeout is None:
-        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
     return url, headers, payload, req_timeout
 
 

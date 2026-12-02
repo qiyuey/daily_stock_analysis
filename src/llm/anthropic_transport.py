@@ -87,6 +87,8 @@ _FILTERED_KWARGS = frozenset(
         "_dsa_force_max_tokens",
         "_dsa_disable_stream_options",
         "_dsa_disable_response_format",
+        "_dsa_omit_params",
+        "_dsa_requested_temperature",
     }
 )
 
@@ -110,6 +112,10 @@ def _merge_request_defaults(
             merged[k] = v
     if kwargs.get("_dsa_disable_response_format"):
         merged.pop("response_format", None)
+    omit_params = kwargs.get("_dsa_omit_params")
+    if isinstance(omit_params, (tuple, list, set, frozenset)):
+        for param in omit_params:
+            merged.pop(str(param), None)
     return merged
 
 
@@ -471,7 +477,14 @@ def build_anthropic_payload(
     if isinstance(kwargs.get("extra_body"), Mapping):
         merged_extra.update(kwargs["extra_body"])
 
+    model = wire_model.lower()
+    uses_adaptive_thinking = model in {"claude-sonnet-5-5", "claude-opus-5-5"}
     thinking_cfg = _resolve_thinking_config(kwargs, merged_extra)
+    if uses_adaptive_thinking and thinking_cfg:
+        if thinking_cfg.get("type") == "enabled":
+            thinking_cfg = {"type": "adaptive"}
+        elif thinking_cfg.get("type") == "disabled":
+            thinking_cfg = {"type": "between_tools"} if model == "claude-sonnet-5-5" else None
     thinking_enabled = (
         isinstance(thinking_cfg, Mapping)
         and str(thinking_cfg.get("type") or "").lower() == "enabled"
@@ -541,6 +554,15 @@ def build_anthropic_payload(
     for key, value in merged_extra.items():
         if value is not None and key not in {"thinking", "reasoning_effort"} and not str(key).startswith("_dsa_"):
             body[key] = copy.deepcopy(value)
+
+    if uses_adaptive_thinking:
+        for param in ("temperature", "top_p", "top_k"):
+            body.pop(param, None)
+        effort = str(kwargs.get("reasoning_effort") or merged_extra.get("reasoning_effort") or "").lower()
+        if effort in {"low", "medium", "high", "xhigh", "max"}:
+            output_config = body.setdefault("output_config", {})
+            if isinstance(output_config, dict):
+                output_config.setdefault("effort", effort)
 
     # P2: Keep caller parallel_tool_calls=False authoritative AFTER extra_body merge.
     if anthropic_tools and caller_disable_parallel:
@@ -990,28 +1012,61 @@ def prepare_anthropic_request(
     *,
     default_timeout: float = 120.0,
 ) -> PreparedRequest:
-    """Build URL, headers (``x-api-key`` + ``anthropic-version``), JSON body, and timeout."""
-    url = entry.endpoint_url or resolve_anthropic_endpoint_url(entry.api_base)
-    headers: Dict[str, str] = {
-        "Content-Type": "application/json",
-        "anthropic-version": ANTHROPIC_DEFAULT_VERSION,
-    }
+    """Build URL, headers, JSON body, and timeout for Anthropic Messages or Vertex Claude."""
+    is_vertex_claude = entry.vertex_mode == "anthropic"
+    if is_vertex_claude:
+        from src.llm.native_resolve import resolve_vertex_claude_endpoint_url
+
+        url = resolve_vertex_claude_endpoint_url(
+            entry.endpoint_url or entry.api_base,
+            wire_model=entry.wire_model,
+            stream=stream,
+        )
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+    else:
+        url = entry.endpoint_url or resolve_anthropic_endpoint_url(entry.api_base)
+        headers = {
+            "Content-Type": "application/json",
+            "anthropic-version": ANTHROPIC_DEFAULT_VERSION,
+        }
     skip_sensitive = bool(kwargs.get("_dsa_skip_sensitive_caller_headers"))
+    disable_env_expansion = bool(kwargs.get("_dsa_disable_env_expansion"))
     merge_header_overrides(headers, {"extra_headers": entry.extra_headers})
     merge_header_overrides(
         headers,
         kwargs,
-        resolve_env_fn=resolve_env_reference,
+        resolve_env_fn=None if disable_env_expansion else resolve_env_reference,
         safe_allowlist_only=skip_sensitive,
     )
 
-    api_key = entry.api_key or (None if skip_sensitive else kwargs.get("api_key"))
-    if (
-        api_key
-        and not has_header_case_insensitive(headers, "x-api-key")
-        and not has_header_case_insensitive(headers, "authorization")
-    ):
-        headers["x-api-key"] = str(api_key)
+    req_timeout = kwargs.get("timeout")
+    if req_timeout is None:
+        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
+    auth_timeout = kwargs.get("_dsa_auth_timeout")
+    if auth_timeout is None and isinstance(req_timeout, (int, float)):
+        auth_timeout = float(req_timeout)
+
+    if is_vertex_claude:
+        if entry.auth_mode == "vertex_adc":
+            if not has_header_case_insensitive(headers, "authorization"):
+                from src.llm.vertex_auth import apply_vertex_adc_auth
+
+                apply_vertex_adc_auth(
+                    headers,
+                    url=url,
+                    vertex_credentials=entry.vertex_credentials,
+                    timeout=auth_timeout,
+                )
+        elif entry.api_key and not has_header_case_insensitive(headers, "authorization") and not has_header_case_insensitive(headers, "x-api-key"):
+            headers["Authorization"] = f"Bearer {entry.api_key}"
+    else:
+        api_key = entry.api_key or (None if skip_sensitive else kwargs.get("api_key"))
+        if (
+            api_key
+            and not has_header_case_insensitive(headers, "x-api-key")
+            and not has_header_case_insensitive(headers, "authorization")
+        ):
+            headers["x-api-key"] = str(api_key)
 
     effective_kwargs = _merge_request_defaults(entry, kwargs)
     payload = build_anthropic_payload(
@@ -1021,7 +1076,13 @@ def prepare_anthropic_request(
         deployment_extra_body=entry.extra_body,
         **effective_kwargs,
     )
-    req_timeout = kwargs.get("timeout")
-    if req_timeout is None:
-        req_timeout = entry.timeout if entry.timeout is not None else default_timeout
+    omit_params = kwargs.get("_dsa_omit_params")
+    if isinstance(omit_params, (tuple, list, set, frozenset)):
+        for param in omit_params:
+            payload.pop(str(param), None)
+    if is_vertex_claude:
+        payload.pop("model", None)
+        payload.setdefault("anthropic_version", "vertex-2023-10-16")
+        if not stream:
+            payload.pop("stream", None)
     return url, headers, payload, req_timeout

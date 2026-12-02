@@ -409,7 +409,7 @@ def baostock_socket_io_guard(
         and getattr(orig_connect, "__module__", "") == "baostock.util.socketutil"
     )
 
-    def _guarded_connect(self_util) -> None:
+    def _guarded_connect(self_util, api_key: str = "") -> None:
         if guard.is_aborted or guard.is_cancelled():
             guard.force_abort(TimeoutError("Baostock socket connect cancelled"))
             setattr(bs_context, "default_socket", None)
@@ -422,12 +422,16 @@ def baostock_socket_io_guard(
         bs_cons = sys.modules.get("baostock.common.contants")
         if bs_cons is None:
             import baostock.common.contants as bs_cons
+        # Older SDKs pass no argument; 0.9.4+ forwards the key and selects a VIP host.
+        host = (
+            bs_cons.BAOSTOCK_VIP_SERVER_IP if api_key.startswith("bs-") else bs_cons.BAOSTOCK_SERVER_IP
+        )
         sock_mod = getattr(bs_sock, "socket", socket)
         sock_obj = sock_mod.socket(socket.AF_INET, socket.SOCK_STREAM)
         guard.set_active_socket(sock_obj)
         try:
             sock_obj.settimeout(max(remaining, 0.01))
-            sock_obj.connect((bs_cons.BAOSTOCK_SERVER_IP, bs_cons.BAOSTOCK_SERVER_PORT))
+            sock_obj.connect((host, bs_cons.BAOSTOCK_SERVER_PORT))
         except Exception as exc:
             guard.record_io_error(exc)
             _force_close_socket(sock_obj)

@@ -14,8 +14,23 @@ import pandas as pd
 
 import src.services.screening.daily as screening_daily
 from data_provider.base import DataFetchError
-from data_provider.baostock_fetcher import BAOSTOCK_SESSION_LOCK, BaostockFetcher
+from data_provider.baostock_fetcher import (
+    BAOSTOCK_SESSION_LOCK,
+    BaostockFetcher,
+    baostock_socket_io_guard,
+)
 from src.core.stock_execution_context import StockCancellationToken, set_current_stock_cancellation
+
+
+def _baostock_empty_history_page(bs_cons) -> str:
+    """Encode a successful second page with no rows (legacy Baostock EOF)."""
+    body = bs_cons.MESSAGE_SPLIT.join(
+        ["0", "success", "query_history_k_data_plus", "uid", "2", "1", ""]
+    )
+    header = bs_cons.MESSAGE_SPLIT.join(
+        [bs_cons.BAOSTOCK_CLIENT_VERSION, "20", str(len(body)).zfill(10)]
+    )
+    return f"{header}{body}\n"
 
 
 class TestBaostockFetcher(unittest.TestCase):
@@ -26,6 +41,33 @@ class TestBaostockFetcher(unittest.TestCase):
 
         self.assertEqual(fetcher._convert_stock_code("689009"), "sh.689009")
         self.assertEqual(fetcher._convert_stock_code("688981"), "sh.688981")
+
+    def test_socket_guard_preserves_legacy_anonymous_and_vip_connect_routes(self) -> None:
+        import baostock.common.contants as bs_cons
+        import baostock.common.context as bs_context
+        import baostock.util.socketutil as bs_sock
+
+        original_connect = bs_sock.SocketUtil.connect
+        for args, host in (
+            ((), bs_cons.BAOSTOCK_SERVER_IP),                 # Older SDK
+            (("0",), bs_cons.BAOSTOCK_SERVER_IP),             # 0.9.4 anonymous login
+            (("bs-test-only",), "vip.example.invalid"),       # 0.9.4 VIP route
+        ):
+            with self.subTest(args=args):
+                raw_socket = MagicMock()
+                socket_factory = MagicMock(return_value=raw_socket)
+                with patch.object(bs_sock, "socket", types.SimpleNamespace(socket=socket_factory)), \
+                        patch.object(bs_context, "default_socket", None, create=True), \
+                        patch.object(bs_cons, "BAOSTOCK_VIP_SERVER_IP", "vip.example.invalid", create=True):
+                    with BAOSTOCK_SESSION_LOCK, baostock_socket_io_guard(rpc_timeout_seconds=3) as guard:
+                        bs_sock.SocketUtil().connect(*args)
+                        self.assertIs(bs_context.default_socket, raw_socket)
+                        self.assertFalse(guard.is_aborted)
+                    self.assertIs(bs_sock.SocketUtil.connect, original_connect)
+                raw_socket.connect.assert_called_once_with((host, bs_cons.BAOSTOCK_SERVER_PORT))
+                raw_socket.settimeout.assert_called_once()
+                self.assertGreater(raw_socket.settimeout.call_args.args[0], 0)
+                self.assertLessEqual(raw_socket.settimeout.call_args.args[0], 3)
 
     def test_baostock_session_serializes_concurrent_calls_and_skips_logout_on_login_failure(self) -> None:
         state_lock = threading.Lock()
@@ -603,18 +645,9 @@ class TestBaostockFetcher(unittest.TestCase):
                 screening_daily._fetch_daily_baostock("600519", lookback_days=30)
 
         # Case 3: clean EOF succeeds in both 0.8.9-style server EOF and 0.9.4-style short-page EOF
-        def _encode_eof_page() -> str:
-            body = bs_cons.MESSAGE_SPLIT.join(
-                ["0", "success", "query_history_k_data_plus", "uid", "2", "1", ""]
-            )
-            header = bs_cons.MESSAGE_SPLIT.join(
-                [bs_cons.BAOSTOCK_CLIENT_VERSION, "20", str(len(body)).zfill(10)]
-            )
-            return f"{header}{body}\n"
-
         with patch.object(bs_cons, "BAOSTOCK_PER_PAGE_COUNT", 1), patch.object(
             fetcher, "_get_baostock", return_value=fake_bs_err
-        ), patch.object(bs_sock, "send_msg", return_value=_encode_eof_page()), patch.object(
+        ), patch.object(bs_sock, "send_msg", return_value=_baostock_empty_history_page(bs_cons)), patch.object(
             BaostockFetcher._fetch_raw_data.retry, "sleep", side_effect=lambda _s: None
         ):
             df_eof = fetcher._fetch_raw_data("600519", "2026-03-16", "2026-03-18")
@@ -656,6 +689,7 @@ class TestBaostockFetcher(unittest.TestCase):
         """OR-COR-cc9cb4e5: frozen PyInstaller bytecode without .py source files handles short pages cleanly."""
         import sys
         import baostock.common.contants as bs_cons
+        import baostock.util.socketutil as bs_sock
         from baostock.data.resultset import ResultData
         import data_provider.baostock_fetcher as baostock_fetcher
         from tenacity import RetryError
@@ -690,12 +724,15 @@ class TestBaostockFetcher(unittest.TestCase):
             ),
         )
 
-        # Case 1: real ResultData with inspect.getsource raising OSError (PyInstaller bytecode-only)
+        # Real 0.8.x cursors still request an explicit EOF after a short page.
+        # Real 0.9.4+ cursors stop immediately, with no source text required.
         baostock_fetcher._BAOSTOCK_RESULT_SKIPS_NON_FULL_PAGE.clear()
         with patch("inspect.getsource", side_effect=OSError("source code not available")), patch.object(
             bs_cons, "BAOSTOCK_PER_PAGE_COUNT", 500
         ), patch.object(fetcher, "_get_baostock", return_value=fake_bs), patch.dict(
             sys.modules, {"baostock": fake_bs_screening}
+        ), patch.object(
+            bs_sock, "send_msg", return_value=_baostock_empty_history_page(bs_cons)
         ):
             df_fetcher = fetcher._fetch_raw_data("600519", "2026-03-16", "2026-03-18")
             df_screening = screening_daily._fetch_daily_baostock("600519", lookback_days=30)
@@ -903,6 +940,7 @@ class TestBaostockFetcher(unittest.TestCase):
         import sys
         import baostock.common.contants as bs_cons
         import baostock.common.context as bs_context
+        import baostock.util.socketutil as bs_sock
         from baostock.data.resultset import ResultData
         from tenacity import RetryError
 
@@ -978,6 +1016,8 @@ class TestBaostockFetcher(unittest.TestCase):
         )
         with patch.object(bs_cons, "BAOSTOCK_PER_PAGE_COUNT", 500), patch.object(
             fetcher, "_get_baostock", return_value=fake_bs_ok
+        ), patch.object(
+            bs_sock, "send_msg", return_value=_baostock_empty_history_page(bs_cons)
         ):
             df_ok = fetcher._fetch_raw_data("600519", "2026-03-16", "2026-03-18")
         self.assertEqual(len(df_ok), 1)

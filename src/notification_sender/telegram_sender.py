@@ -9,13 +9,17 @@ Telegram 发送提醒服务
 import logging
 import re
 import time
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 import markdown2
 import requests
 
 from src.config import Config
 from src.formatters import _custom_unit_to_index, strip_hidden_markdown_metadata, utf16_len
+from src.services.telegram_html_renderer import (
+    render_telegram_html_chunks,
+    strip_telegram_html_tags,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -108,12 +112,14 @@ class TelegramSender:
         chat_id: Optional[str] = None,
         message_thread_id: Optional[str] = None,
         timeout_seconds: Optional[float] = None,
+        viewmodel: Optional[Any] = None,
     ) -> bool:
         """
         推送消息到 Telegram。含 Markdown 表格的报告使用富文本消息。
 
         Args:
             content: 消息内容（Markdown 格式）
+            viewmodel: 可选结构化报告 ViewModel；非富文本表格消息使用 Telegram HTML 渲染
 
         Returns:
             是否发送成功
@@ -134,11 +140,7 @@ class TelegramSender:
         message_thread_id = target_message_thread_id
 
         try:
-            sanitized_content = strip_hidden_markdown_metadata(content).strip()
-            if not sanitized_content:
-                logger.warning("Telegram message content is empty, skipping")
-                return False
-
+            sanitized_content = strip_hidden_markdown_metadata(content or "").strip()
             api_base = f"https://api.telegram.org/bot{bot_token}"
             if "|" in sanitized_content and "<table>\n<thead>" in markdown2.markdown(
                 sanitized_content, extras=["tables", "fenced-code-blocks"]
@@ -152,6 +154,29 @@ class TelegramSender:
                         return rich_result
                 else:
                     logger.warning("Telegram rich message exceeds the text limit; sending regular text")
+
+            if viewmodel is not None:
+                try:
+                    html_chunks = render_telegram_html_chunks(viewmodel, max_utf16=4096)
+                except Exception as exc:
+                    logger.warning("Telegram HTML render failed, falling back to report text: %s", exc)
+                    html_chunks = []
+                if html_chunks:
+                    all_success = True
+                    for idx, chunk in enumerate(html_chunks):
+                        if not self._send_telegram_message(
+                            f"{api_base}/sendMessage", chat_id, chunk, message_thread_id,
+                            timeout_seconds=timeout_seconds, parse_mode="HTML",
+                            plain_fallback_text=strip_telegram_html_tags(chunk),
+                        ):
+                            all_success = False
+                        if idx < len(html_chunks) - 1:
+                            time.sleep(0.5)
+                    return all_success
+
+            if not sanitized_content:
+                logger.warning("Telegram message content is empty, skipping")
+                return False
 
             text, entities = _render_telegram_text(sanitized_content)
             if not text.strip():
@@ -222,6 +247,8 @@ class TelegramSender:
         *,
         timeout_seconds: Optional[float] = None,
         entities: Optional[list[dict]] = None,
+        parse_mode: Optional[str] = None,
+        plain_fallback_text: Optional[str] = None,
     ) -> bool:
         """Send a single Telegram message with exponential backoff retry (Fixes #287)"""
         payload = {
@@ -232,6 +259,8 @@ class TelegramSender:
 
         if entities:
             payload['entities'] = entities
+        elif parse_mode:
+            payload['parse_mode'] = parse_mode
         if message_thread_id:
             payload['message_thread_id'] = message_thread_id
 
@@ -246,12 +275,16 @@ class TelegramSender:
                 return True
             error_desc = result.get('description', 'unknown error')
             logger.error(f"Telegram returned error: {error_desc}")
-            if entities and self._should_fallback_to_plain_text(error_desc=error_desc):
-                return self._send_plain_text_fallback(api_url, payload, timeout_seconds=timeout_seconds)
+            if (entities or parse_mode) and self._should_fallback_to_plain_text(error_desc=error_desc):
+                return self._send_plain_text_fallback(
+                    api_url, payload, text=plain_fallback_text, timeout_seconds=timeout_seconds,
+                )
             return False
 
-        if entities and self._should_fallback_to_plain_text(response_text=response.text):
-            return self._send_plain_text_fallback(api_url, payload, timeout_seconds=timeout_seconds)
+        if (entities or parse_mode) and self._should_fallback_to_plain_text(response_text=response.text):
+            return self._send_plain_text_fallback(
+                api_url, payload, text=plain_fallback_text, timeout_seconds=timeout_seconds,
+            )
         logger.error(f"Telegram request failed: HTTP {response.status_code}")
         logger.error(f"Response body: {response.text}")
         return False
@@ -321,6 +354,8 @@ class TelegramSender:
             "parse entities",
             "parse_mode",
             "markdown",
+            "unsupported start tag",
+            "unexpected end tag",
         )
         return any(marker in haystack for marker in markers)
 
@@ -329,12 +364,16 @@ class TelegramSender:
         api_url: str,
         payload: dict,
         *,
+        text: Optional[str] = None,
         timeout_seconds: Optional[float] = None,
     ) -> bool:
-        """Retry without formatting if Telegram rejects the supplied entities."""
+        """Retry without formatting if Telegram rejects the supplied formatting."""
         logger.info("Telegram rejected message formatting, retrying in plain text...")
         plain_payload = dict(payload)
         plain_payload.pop('entities', None)
+        plain_payload.pop('parse_mode', None)
+        if text is not None:
+            plain_payload['text'] = text
 
         try:
             response = requests.post(api_url, json=plain_payload, timeout=timeout_seconds or 10)

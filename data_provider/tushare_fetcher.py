@@ -797,9 +797,9 @@ class TushareFetcher(BaseFetcher):
             return f"{code}.BJ"
         
         # Regular stocks
-        # Shanghai: 600xxx, 601xxx, 603xxx, 605xxx, 688xxx (STAR Market)
+        # Shanghai: 600xxx, 601xxx, 603xxx, 605xxx, 688xxx (STAR Market), 689xxx (STAR CDRs)
         # Shenzhen: 000xxx, 001xxx, 002xxx, 003xxx, 300xxx, 301xxx (ChiNext)
-        if code.startswith(('600', '601', '603', '605', '688')):
+        if code.startswith(('600', '601', '603', '605', '688', '689')):
             return f"{code}.SH"
         elif code.startswith(('000', '001', '002', '003', '300', '301')):
             return f"{code}.SZ"
@@ -1125,8 +1125,6 @@ class TushareFetcher(BaseFetcher):
             change_amount = price - pre_close
             change_pct = (change_amount / pre_close) * 100
 
-            raw_volume = safe_int(row.get('volume'))
-            volume = raw_volume // 100 if raw_volume is not None else None
             raw_name = row.get('name')
             name = "" if pd.isna(raw_name) else str(raw_name)
 
@@ -1138,7 +1136,7 @@ class TushareFetcher(BaseFetcher):
                 price=price,
                 change_pct=round(change_pct, 2),
                 change_amount=round(change_amount, 2),
-                volume=volume,  # 转换为手
+                volume=safe_int(row.get('volume')),  # Legacy quotes already report shares.
                 amount=safe_float(row.get('amount')),
                 high=safe_float(row.get('high')),
                 low=safe_float(row.get('low')),

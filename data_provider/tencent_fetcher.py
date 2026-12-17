@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tencent direct daily K-lines and market breadth for A-share fallback routing."""
+"""Tencent direct daily K-lines, market breadth, and closing capital-flow fallback."""
 
 from __future__ import annotations
 
@@ -21,10 +21,18 @@ try:
 except ImportError:  # pragma: no cover - dependency is present in supported installs
     xcals = None
 
-from src.core.trading_calendar import get_market_now
+from src.core.trading_calendar import get_effective_trading_date, get_market_now
 from src.data.stock_index_loader import get_active_a_share_stock_codes
 
-from .base import BaseFetcher, DataFetchError, STANDARD_COLUMNS, normalize_stock_code, is_bse_code
+from .base import (
+    BaseFetcher,
+    DataFetchError,
+    STANDARD_COLUMNS,
+    _is_etf_code,
+    _is_non_cn_request,
+    is_bse_code,
+    normalize_stock_code,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,10 +61,13 @@ class TencentFetcher(BaseFetcher):
     # fallback chain and try Tencent before AkShare/PyTDX/Baostock/YFinance.
     priority = 5
     allow_empty_daily_data = True
+    capital_flow_markets = {"cn"}
 
     _KLINE_ENDPOINT = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
     _QUOTE_ENDPOINT = "https://qt.gtimg.cn/q"
+    _FUND_FLOW_ENDPOINT = "https://proxy.finance.qq.com/cgi/cgi-bin/fundflow/hsfundtab"
     _HTTP_TIMEOUT_SECONDS = 8
+    _FUND_FLOW_TIMEOUT_SECONDS = 3
 
     def __init__(self) -> None:
         self.priority = _read_tencent_priority()
@@ -104,6 +115,8 @@ class TencentFetcher(BaseFetcher):
             return _empty_daily_frame()
 
         df = df[(df["date"] >= start_date) & (df["date"] <= end_date)]
+        if symbol.startswith("bj") and len(df) == 1 and (pd.Timestamp(end_date) - pd.Timestamp(start_date)).days >= 14:
+            raise DataFetchError("Tencent returned only a BSE snapshot for a multi-week request")
         if df.empty:
             logger.info(
                 "TencentFetcher daily history outside requested range for %s: %s~%s",
@@ -116,12 +129,23 @@ class TencentFetcher(BaseFetcher):
 
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
         normalized = df.copy()
+        if "date" in normalized.columns:
+            normalized = normalized.sort_values("date", ascending=True).reset_index(drop=True)
         for column in ("open", "high", "low", "close", "volume", "amount"):
             if column in normalized.columns:
                 normalized[column] = pd.to_numeric(normalized[column], errors="coerce")
+        from .base import derive_pct_chg_with_missing_dates
+
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if "pct_chg" not in normalized.columns:
-            normalized["pct_chg"] = normalized["close"].pct_change().fillna(0.0) * 100
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                normalized.get("date"),
+                normalized["close"],
+            )
+            normalized["pct_chg"] = raw_pct_chg.fillna(0.0)
         normalized = normalized[["date", "open", "high", "low", "close", "volume", "amount", "pct_chg"]]
+        if pct_chg_missing_dates:
+            normalized.attrs["pct_chg_missing_dates"] = pct_chg_missing_dates
         return normalized
 
     def get_market_stats(
@@ -238,6 +262,57 @@ class TencentFetcher(BaseFetcher):
                 exc_info=True,
             )
             return None
+
+    def get_capital_flow(self, stock_code: str) -> dict[str, Any]:
+        """Return the most recent completed session's closing main-order flow in yuan."""
+        if _is_non_cn_request(stock_code) or _is_etf_code(normalize_stock_code(stock_code)):
+            return {}
+        symbol = _to_tencent_symbol(stock_code)
+        if not symbol.startswith(("sh", "sz")):
+            return {}
+
+        trade_date = get_effective_trading_date("cn")
+        closing_time = f"{trade_date:%Y%m%d}1500"
+        response = requests.get(
+            self._FUND_FLOW_ENDPOINT,
+            params={"code": symbol, "type": "todayFundTrend", "klineNeedDay": 1},
+            headers={"Referer": "https://gu.qq.com/", "User-Agent": "Mozilla/5.0"},
+            timeout=self._FUND_FLOW_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("code") != 0:
+            raise DataFetchError("Tencent capital flow API returned an error")
+        data = payload.get("data")
+        trend = data.get("todayFundTrend") if isinstance(data, dict) else None
+        if not isinstance(trend, dict) or trend.get("stockCode") != symbol:
+            raise DataFetchError("Tencent capital flow returned no matching stock")
+        minutes = trend.get("minList")
+        if not isinstance(minutes, list):
+            raise DataFetchError("Tencent capital flow returned no minute records")
+        for row in reversed(minutes):
+            if not isinstance(row, dict) or row.get("time") != closing_time:
+                continue
+            amount = row.get("MainNetInflow")
+            if isinstance(amount, bool):
+                break
+            try:
+                net_inflow = float(amount)
+            except (TypeError, ValueError, OverflowError):
+                break
+            if math.isfinite(net_inflow):
+                return {
+                    "stock_flow": {
+                        "main_net_inflow": net_inflow,
+                        "inflow_5d": None,
+                        "inflow_10d": None,
+                        "date": trade_date.isoformat(),
+                        "source": "tencent",
+                    },
+                    "source_chain": ["tencent:capital_flow"],
+                }
+            break
+        raise DataFetchError("Tencent capital flow returned no valid amount at the expected session close")
 
 
 def _quote_number(value: str) -> float | None:

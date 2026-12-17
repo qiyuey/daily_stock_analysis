@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import socket
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +15,37 @@ from data_provider.pytdx_fetcher import PytdxFetcher
 
 class TestPytdxFetcher(unittest.TestCase):
     """Cover market routing, bar filtering, retry propagation, and stock-name cache."""
+
+    def test_connection_budget_rotates_hosts_and_restores_read_timeout(self):
+        fetcher = PytdxFetcher(hosts=[("one", 1), ("two", 2), ("three", 3)])
+        api = MagicMock()
+        api.connect.side_effect = [False, True]
+        with patch.object(fetcher, "_get_pytdx", return_value=lambda **kw: api), patch(
+            "data_provider.pytdx_fetcher.time.monotonic", side_effect=[10., 10., 11.]
+        ):
+            with fetcher._pytdx_session():
+                pass
+        self.assertEqual(api.connect.call_args_list[0].kwargs["time_out"], 5 / 3)
+        self.assertEqual(api.connect.call_args_list[1].kwargs["time_out"], 2)
+        api.client.settimeout.assert_called_once_with(5.0)
+
+    def test_failed_connect_closes_socket_before_next_host(self):
+        fetcher = PytdxFetcher(hosts=[("one", 1), ("two", 2)])
+        api = MagicMock()
+        sockets = []
+
+        def fail(*args, **kwargs):
+            if sockets:
+                assert sockets[-1].fileno() == -1
+            api.client = socket.socket()
+            sockets.append(api.client)
+            raise TimeoutError("timeout")
+
+        api.connect.side_effect = fail
+        with patch.object(fetcher, "_get_pytdx", return_value=lambda **kw: api):
+            with self.assertRaises(DataFetchError), fetcher._pytdx_session():
+                self.fail("connection should fail")
+        self.assertEqual([s.fileno() for s in sockets], [-1, -1])
 
     def test_get_market_code_routes_shanghai_etfs_to_sh_and_shenzhen_etfs_to_sz(self) -> None:
         fetcher = PytdxFetcher(hosts=[])

@@ -341,3 +341,32 @@ def test_limit_up_pool_zero_pads_first_seal_times_before_sorting(monkeypatch, ak
     assert [row["code"] for row in result] == ["000001", "000003", "000002"]
     assert result[0]["first_limit_time"] == "092500"
     assert result[0]["last_limit_time"] == "093000"
+
+
+@pytest.mark.parametrize("symbol,source", [("sh510300", "tencent"), ("sz159915", "sina")])
+def test_etf_uses_requested_quote_endpoint(monkeypatch, akshare_fetcher, symbol, source):
+    breaker = _DummyCircuitBreaker()
+    monkeypatch.setattr("data_provider.akshare_fetcher.get_realtime_circuit_breaker", lambda: breaker)
+    payload = _make_tencent_payload() if source == "tencent" else _make_sina_payload()
+    payload = payload.replace("sh601006", symbol).replace("601006", symbol[2:])
+
+    def fetch(url, **kwargs):
+        assert symbol in url
+        return _DummyResponse(200, payload)
+
+    monkeypatch.setattr(requests, "get", fetch)
+    quote = akshare_fetcher.get_realtime_quote(symbol[2:], source=source)
+    assert quote.price == 5.19
+    assert breaker.successes == ["akshare_" + source]
+
+
+@pytest.mark.parametrize("symbol,source,expected", [
+    ("sh000300", "sina", 12345600), ("sz399006", "sina", 123456),
+    ("sh000300", "tencent", 123400), ("sz399006", "tencent", 123400),
+])
+def test_index_quote_normalizes_lots_only_when_reported(monkeypatch, akshare_fetcher, symbol, source, expected):
+    monkeypatch.setattr("data_provider.akshare_fetcher.get_realtime_circuit_breaker", _DummyCircuitBreaker)
+    payload = _make_tencent_payload() if source == "tencent" else _make_sina_payload()
+    payload = payload.replace("sh601006", symbol).replace("601006", symbol[2:])
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _DummyResponse(200, payload))
+    assert akshare_fetcher.get_realtime_quote(symbol, source=source).volume == expected

@@ -2,7 +2,12 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-workspace=$(mktemp -d)
+# BSD mktemp without an explicit template may ignore the caller's TMPDIR.
+if [[ -n "${TMPDIR:-}" ]]; then
+  workspace=$(mktemp -d "${TMPDIR%/}/dsa-auth.XXXXXXXX")
+else
+  workspace=$(mktemp -d)
+fi
 if command -v cygpath >/dev/null 2>&1; then
   workspace=$(cygpath -m "$workspace")
 fi

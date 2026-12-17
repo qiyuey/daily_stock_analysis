@@ -615,8 +615,8 @@ def test_interactive_bot_context_threads_viewmodel_to_feishu_telegram_and_wecom(
     assert "贵州茅台" in wecom_sent[0][1]
 
 
-def test_telegram_and_wecom_aibot_fallback_flatten_pipe_tables_safely():
-    # 1. Telegram fallback flattens pipe tables while keeping \n---\n chunk boundaries intact
+def test_telegram_preserves_tables_and_wecom_aibot_flattens_them_safely():
+    # 1. Telegram regular text preserves table rows and \n---\n chunk boundaries intact
     sender = TelegramSender(SimpleNamespace(
         telegram_bot_token="tok",
         telegram_chat_id="123",
@@ -632,10 +632,13 @@ def test_telegram_and_wecom_aibot_fallback_flatten_pipe_tables_safely():
         "### 风险提示\n"
         "- 严格执行止损纪律"
     )
-    converted = sender._convert_to_telegram_markdown(md_with_table_and_hr)
-    assert "| --- |" not in converted
-    assert "• 理想买点：1480.00元" in converted
-    assert "• 止损位：1430.00元" in converted
+    with patch.object(sender, "_send_telegram_rich_message", return_value=None), \
+         patch.object(sender, "_send_telegram_message", return_value=True) as send:
+        assert sender.send_to_telegram(md_with_table_and_hr)
+    send.assert_called_once()
+    converted = send.call_args.args[2]
+    assert "| 理想买点 | 1480.00元 |" in converted
+    assert "| 止损位 | 1430.00元 |" in converted
     assert "\n---\n" in converted
     assert utf16_len(converted) < 4096
 

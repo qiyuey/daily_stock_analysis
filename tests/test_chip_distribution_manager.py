@@ -182,3 +182,38 @@ def test_manager_records_failed_chip_attempt_and_falls_back_to_next_fetcher():
         "provider_run_started",
         "provider_run",
     ]
+
+
+def test_sina_turnover_estimate_is_last_and_rejects_unreliable_history(monkeypatch):
+    from datetime import date
+    import pandas as pd
+    from data_provider.akshare_fetcher import AkshareFetcher, _estimate_turnover_costs
+
+    day = date(2026, 12, 17)
+    monkeypatch.setattr("src.core.trading_calendar.get_effective_trading_date", lambda _: day)
+    frame = pd.DataFrame({
+        "日期": pd.bdate_range(end=day, periods=210), "最高": [11] * 209 + [21],
+        "最低": [9] * 209 + [19], "收盘": [10] * 209 + [20],
+        "turnover": [0.] * 208 + [1., .25],
+    })
+    ak = AkshareFetcher(sleep_min=0, sleep_max=0)
+    monkeypatch.setattr(ak, "get_chip_distribution", lambda code: None)
+    other = _ChipFetcher("OtherFetcher", 10, ChipDistribution(code="601398", avg_cost=8))
+    manager = DataFetcherManager(fetchers=[ak, other])
+    get_chip_circuit_breaker().reset()
+    with patch.object(ak, "_fetch_stock_data_sina", return_value=frame) as fetch, patch(
+        "src.config.get_config", return_value=SimpleNamespace(enable_chip_distribution=True)
+    ):
+        assert manager.get_chip_distribution("601398").avg_cost == 8
+        fetch.assert_not_called()
+        other._result = None
+        chip = manager.get_chip_distribution("601398")
+        assert chip.source == "sina_turnover_estimate" and chip.date == day.isoformat()
+        assert chip.avg_cost == 12.5 and chip.cost_90_low == 10 and chip.cost_90_high == 20
+        for code in ("sh000300", "hk00700", "510300", "AAPL"):
+            assert manager.get_chip_distribution(code) is None
+        fetch.assert_called_once()
+    assert _estimate_turnover_costs("601398", frame, "2026-12-18") is None
+    for invalid in [frame.iloc[1:], frame.assign(turnover=float("inf")), frame.assign(收盘=99),
+                    frame.assign(turnover=0), frame.assign(日期=day)]:
+        assert _estimate_turnover_costs("601398", invalid, day.isoformat()) is None

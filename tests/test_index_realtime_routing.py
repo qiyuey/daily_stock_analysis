@@ -259,6 +259,7 @@ class EfinanceIndexQuoteTestCase(unittest.TestCase):
         self.assertEqual(quote.code, "sh000016")
         self.assertEqual(quote.name, "上证50")
         self.assertEqual(quote.price, 2905.08)
+        self.assertEqual(quote.volume, 4532345400)
         self.assertEqual(quote.source, RealtimeSource.EFINANCE)
         self.assertEqual(mock_get.call_args.kwargs["params"]["secid"], "1.000016")
 

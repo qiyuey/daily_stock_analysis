@@ -30,10 +30,11 @@ import random
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List, Tuple
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 import requests
 from tenacity import (
@@ -409,6 +410,43 @@ def _terminate_akshare_process(process) -> None:
         process.join(_AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE)
 
 
+def _estimate_turnover_costs(code: str, history: pd.DataFrame, session: str) -> Optional[ChipDistribution]:
+    """Weight daily typical prices by the portion surviving subsequent turnover."""
+    columns = ["最高", "最低", "收盘", "turnover"]
+    if not {"日期", *columns}.issubset(history.columns):
+        return None
+    dates = pd.to_datetime(history["日期"], errors="coerce")
+    if dates.isna().any() or dates.duplicated().any() or dates.max() != pd.Timestamp(session):
+        return None
+    # Use a full 210-session window as in stock_cyq_em. Sina turnover is a fraction.
+    bars = history.assign(date=dates).sort_values("date").tail(210)
+    values = bars[columns].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+    if len(values) < 210 or not np.isfinite(values).all():
+        return None
+    high, low, close, turnover = values.T
+    if (low <= 0).any() or (low > close).any() or (close > high).any() or (turnover < 0).any():
+        return None
+    rates = turnover.clip(max=1)
+    survival = np.cumprod(1 - rates[:0:-1])[::-1]
+    weights = rates * np.append(survival, 1.0)
+    if weights.sum() <= 0 or rates[-1] == 0:
+        return None
+    weights /= weights.sum()
+    prices = (high + low + close) / 3
+    order = prices.argsort()
+    cumulative = weights[order].cumsum()
+    lo90, lo70, hi70, hi90 = prices[order][np.searchsorted(cumulative, [.05, .15, .85, .95])]
+    return ChipDistribution(
+        code=code, date=session, source="sina_turnover_estimate",
+        profit_ratio=float(weights[prices <= close[-1]].sum().clip(0, 1)),
+        avg_cost=round(float(prices @ weights), 4),
+        cost_90_low=float(lo90), cost_90_high=float(hi90),
+        cost_70_low=float(lo70), cost_70_high=float(hi70),
+        concentration_90=float((hi90 - lo90) / (hi90 + lo90)),
+        concentration_70=float((hi70 - lo70) / (hi70 + lo70)),
+    )
+
+
 class AkshareFetcher(BaseFetcher):
     """
     Akshare 数据源实现
@@ -522,10 +560,51 @@ class AkshareFetcher(BaseFetcher):
         else:
             return self._fetch_stock_data(stock_code, start_date, end_date)
 
-    def _fetch_index_data(
-        self, stock_code: str, start_date: str, end_date: str
-    ) -> pd.DataFrame:
-        """Fetch a registry-recognized A-share index from Eastmoney."""
+    def _fetch_sina_history(self, symbol: str, start: str, end: str, *, hk: bool) -> pd.DataFrame:
+        """Sina returns full history. Restrict it to the requested inclusive window."""
+        import akshare as ak
+
+        api = "stock_hk_daily" if hk else "stock_zh_index_daily"
+        frame = _akshare_call_with_timeout(
+            getattr(ak, api), symbol=symbol, timeout=self._history_call_timeout,
+            call_name=f"ak.{api}", **({"adjust": "qfq"} if hk else {}),
+        )
+        if frame is None or frame.empty:
+            return pd.DataFrame()
+        dates = pd.to_datetime(frame["date"], errors="raise")
+        frame = frame.loc[dates.between(start, end)].copy()
+        if frame["date"].duplicated().any():
+            raise DataFetchError(f"Duplicate Sina daily dates for {symbol}")
+        frame = frame.sort_values("date").reset_index(drop=True)
+        if hk:
+            from .base import derive_pct_chg_with_missing_dates
+
+            changes, missing = derive_pct_chg_with_missing_dates(frame["date"], frame["close"])
+            frame["pct_chg"] = changes
+            frame.attrs["pct_chg_missing_dates"] = missing
+        logger.info("Sina daily fallback for %s returned %d rows", symbol, len(frame))
+        return frame
+
+    def _fetch_index_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
+        import akshare as ak
+
+        allow_sina = stock_code.startswith(("sh", "sz")) and hasattr(ak, "stock_zh_index_daily")
+        try:
+            df = self._fetch_index_em(stock_code, start_date, end_date)
+        except (DataFetchError, ConnectionError, TimeoutError) as exc:
+            if not allow_sina:
+                raise
+            logger.info("Eastmoney index daily unavailable for %s (%s)", stock_code, type(exc).__name__)
+            df = None
+        if isinstance(df, pd.DataFrame) and not df.empty:
+            # Eastmoney quotes SH/SZ index volume in lots. Sina daily already uses shares.
+            if stock_code.startswith(("sh", "sz")) and "volume" in df:
+                df = df.assign(volume=pd.to_numeric(df["volume"], errors="coerce") * 100)
+        elif (df is None or isinstance(df, pd.DataFrame)) and allow_sina:
+            df = self._fetch_sina_history(stock_code, start_date, end_date, hk=False)
+        return self._normalize_index_history(df)
+
+    def _fetch_index_em(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
         import akshare as ak
 
         self._set_random_user_agent()
@@ -558,6 +637,10 @@ class AkshareFetcher(BaseFetcher):
                 raise RateLimitError(f"Akshare 指数接口可能被限流: {exc}") from exc
             raise DataFetchError(f"Akshare 获取指数数据失败: {exc}") from exc
 
+        return df
+
+    @staticmethod
+    def _normalize_index_history(df: Optional[pd.DataFrame]) -> pd.DataFrame:
         if df is None:
             return pd.DataFrame()
         if not isinstance(df, pd.DataFrame):
@@ -588,17 +671,22 @@ class AkshareFetcher(BaseFetcher):
             .drop(columns="_index_sort_date")
             .reset_index(drop=True)
         )
+        from .base import derive_pct_chg_with_missing_dates
+
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if "pct_chg" not in result.columns:
-            close = pd.to_numeric(result["close"], errors="coerce")
-            pct_chg = close.pct_change(fill_method=None) * 100
-            pct_chg = pct_chg.replace(
-                [float("inf"), float("-inf")], float("nan")
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                result.get("date"),
+                result["close"],
             )
+            pct_chg = raw_pct_chg.copy()
             if not pct_chg.empty and pd.isna(pct_chg.iloc[0]):
                 pct_chg.iloc[0] = 0.0
             result["pct_chg"] = pct_chg
         if "amount" not in result.columns:
             result["amount"] = pd.NA
+        if pct_chg_missing_dates:
+            result.attrs["pct_chg_missing_dates"] = pct_chg_missing_dates
         return result
     
     def _fetch_stock_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
@@ -719,8 +807,17 @@ class AkshareFetcher(BaseFetcher):
 
                 # 计算涨跌幅（新浪接口可能不返回）
                 if '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
 
                 return df
             return pd.DataFrame()
@@ -765,8 +862,17 @@ class AkshareFetcher(BaseFetcher):
                 if 'pct_chg' in df.columns:
                     df = df.rename(columns={'pct_chg': '涨跌幅'})
                 elif '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
 
                 return df
             return pd.DataFrame()
@@ -919,14 +1025,24 @@ class AkshareFetcher(BaseFetcher):
                 
                 # 计算涨跌幅（美股接口不直接返回）
                 if '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
                 
                 # 估算成交额（美股接口不返回）
                 if '成交量' in df.columns and '收盘' in df.columns:
                     df['成交额'] = df['成交量'] * df['收盘']
                 else:
                     df['成交额'] = 0
+                    df.attrs['amount_unavailable'] = True
                 
                 return df
             else:
@@ -970,51 +1086,18 @@ class AkshareFetcher(BaseFetcher):
         # 确保代码格式正确（5位数字）
         code = stock_code.lower().replace('hk', '').zfill(5)
         
-        logger.info(
-            f"[API Call] ak.stock_hk_hist(symbol={code}, period=daily, "
-            f"start_date={start_date.replace('-', '')}, end_date={end_date.replace('-', '')}, adjust=qfq)"
-        )
-        
         try:
-            import time as _time
-            api_start = _time.time()
-            
-            # 调用 akshare 获取港股日线数据
-            df = ak.stock_hk_hist(
-                symbol=code,
-                period="daily",
-                start_date=start_date.replace('-', ''),
-                end_date=end_date.replace('-', ''),
-                adjust="qfq"  # 前复权
+            df = _akshare_call_with_timeout(
+                ak.stock_hk_hist, symbol=code, period="daily", adjust="qfq",
+                start_date=start_date.replace("-", ""), end_date=end_date.replace("-", ""),
+                timeout=self._history_call_timeout, call_name="ak.stock_hk_hist",
             )
-            
-            api_elapsed = _time.time() - api_start
-            
-            # 记录返回数据摘要
             if df is not None and not df.empty:
-                logger.info(
-                    f"[API Response] ak.stock_hk_hist succeeded: {len(df)} rows, elapsed {api_elapsed:.2f}s"
-                )
-                logger.info(f"[API Response] Columns: {list(df.columns)}")
-                logger.info(f"[API Response] Date range: {df['日期'].iloc[0]} ~ {df['日期'].iloc[-1]}")
-                logger.debug(f"[API Response] Latest 3 rows:\n{df.tail(3).to_string()}")
-            else:
-                logger.warning(
-                    f"[API Response] ak.stock_hk_hist returned empty data, elapsed {api_elapsed:.2f}s"
-                )
-            
-            return df
-            
-        except Exception as e:
-            error_msg = str(e).lower()
-            
-            # 检测反爬封禁
-            if any(keyword in error_msg for keyword in ['banned', 'blocked', '频率', 'rate', '限制']):
-                logger.warning(f"Possible rate limit/ban detected: {e}")
-                raise RateLimitError(f"Akshare 可能被限流: {e}") from e
-            
-            raise DataFetchError(f"Akshare 获取港股数据失败: {e}") from e
-    
+                return df
+        except (ConnectionError, TimeoutError, requests.RequestException, RuntimeError, ValueError, KeyError) as exc:
+            logger.info("Eastmoney HK history unavailable for %s (%s)", code, type(exc).__name__)
+        return self._fetch_sina_history(code, start_date, end_date, hk=True)
+
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
         """
         标准化 Akshare 数据
@@ -1025,6 +1108,7 @@ class AkshareFetcher(BaseFetcher):
         需要映射到标准列名：
         date, open, high, low, close, volume, amount, pct_chg
         """
+        inherited_attrs = dict(getattr(df, 'attrs', {}))
         df = df.copy()
         
         # 列名映射（Akshare 中文列名 -> 标准英文列名）
@@ -1049,6 +1133,8 @@ class AkshareFetcher(BaseFetcher):
         keep_cols = ['code'] + STANDARD_COLUMNS
         existing_cols = [col for col in keep_cols if col in df.columns]
         df = df[existing_cols]
+        if inherited_attrs:
+            df.attrs.update(inherited_attrs)
         
         return df
 
@@ -1127,7 +1213,7 @@ class AkshareFetcher(BaseFetcher):
             return None
         elif _is_hk_code(stock_code):
             return self._get_hk_realtime_quote(stock_code)
-        elif _is_etf_code(stock_code):
+        elif _is_etf_code(stock_code) and source not in ("sina", "tencent"):
             source_key = "akshare_etf"
             if not circuit_breaker.is_available(source_key):
                 logger.info(f"[Circuit Breaker] Data source {source_key} is open, skipping")
@@ -1375,6 +1461,9 @@ class AkshareFetcher(BaseFetcher):
                 change_amount = price - pre_close
                 change_pct = (change_amount / pre_close) * 100
             
+            volume = safe_int(fields[8])
+            if volume is not None and symbol.startswith("sh") and parse_analysis_target(stock_code).asset_type == ParseStatus.INDEX:
+                volume *= 100
             quote = UnifiedRealtimeQuote(
                 code=stock_code,
                 name=fields[0],
@@ -1382,7 +1471,7 @@ class AkshareFetcher(BaseFetcher):
                 price=price,
                 change_pct=change_pct,
                 change_amount=change_amount,
-                volume=safe_int(fields[8]),  # 成交量（股）
+                volume=volume,
                 amount=safe_float(fields[9]),  # 成交额（元）
                 open_price=safe_float(fields[1]),
                 high=safe_float(fields[4]),
@@ -1527,6 +1616,10 @@ class AkshareFetcher(BaseFetcher):
                 ).isoformat()
             except ValueError:
                 provider_timestamp = None
+            volume = _normalize_tencent_volume(fields)
+            if parse_analysis_target(stock_code).asset_type == ParseStatus.INDEX:
+                lots = safe_int(fields[6])
+                volume = lots * 100 if lots is not None else None
             quote = UnifiedRealtimeQuote(
                 code=stock_code,
                 name=fields[1] if len(fields) > 1 else "",
@@ -1535,7 +1628,7 @@ class AkshareFetcher(BaseFetcher):
                 price=safe_float(fields[3]),
                 change_pct=safe_float(fields[32]),
                 change_amount=safe_float(fields[31]) if len(fields) > 31 else None,
-                volume=_normalize_tencent_volume(fields),
+                volume=volume,
                 amount=amount,
                 open_price=safe_float(fields[5]),
                 high=safe_float(fields[33]) if len(fields) > 33 else None,  # 修正：字段 33 是最高价
@@ -1865,17 +1958,32 @@ class AkshareFetcher(BaseFetcher):
                 return None
 
             row = row.iloc[0]
+            circuit_breaker.record_success(sina_key)
+            try:
+                provider_time = datetime.strptime(
+                    str(row.get('日期时间', '')), "%Y/%m/%d %H:%M:%S",
+                ).replace(tzinfo=ZoneInfo("Asia/Hong_Kong"))
+            except ValueError:
+                logger.info("[HK Realtime-Fallback] %s skipped Sina quote without a valid timestamp", stock_code)
+                return None
+
+            age_seconds = time.time() - provider_time.timestamp()
+            if age_seconds < 0 or int(age_seconds) > get_config().realtime_cache_ttl:
+                logger.info("[HK Realtime-Fallback] %s skipped Sina quote (age %.0fs)", stock_code, age_seconds)
+                return None
+
             quote = UnifiedRealtimeQuote(
                 code=stock_code,
-                name=str(row.get('名称', '')),
-                source=RealtimeSource.AKSHARE_EM,
+                name=str(row.get('中文名称', row.get('名称', ''))),
+                source=RealtimeSource.AKSHARE_SINA,
+                provider_timestamp=provider_time.isoformat(),
+                fallback_from=RealtimeSource.AKSHARE_EM.value,
                 price=safe_float(row.get('最新价')),
                 change_pct=safe_float(row.get('涨跌幅')),
                 change_amount=safe_float(row.get('涨跌额')),
                 volume=safe_int(row.get('成交量')),
                 amount=safe_float(row.get('成交额')),
             )
-            circuit_breaker.record_success(sina_key)
             logger.info(
                 f"[HK Realtime-Fallback] {stock_code} {quote.name}: "
                 f"price={quote.price}, change={quote.change_pct}%"
@@ -1887,6 +1995,20 @@ class AkshareFetcher(BaseFetcher):
             circuit_breaker.record_failure(sina_key, str(e))
             return None
     
+    def estimate_sina_chips(self, stock_code: str) -> Optional[ChipDistribution]:
+        """Estimate the surviving cost of recent trades, never actual account holdings."""
+        from src.core.trading_calendar import get_effective_trading_date
+
+        if not (stock_code.isdigit() and len(stock_code) == 6) or _is_etf_code(stock_code):
+            return None
+        end = get_effective_trading_date("cn")
+        history = self._fetch_stock_data_sina(
+            stock_code, (end - timedelta(days=365)).isoformat(), end.isoformat(),
+        )
+        if history.empty:
+            return None
+        return _estimate_turnover_costs(stock_code, history, end.isoformat())
+
     def get_chip_distribution(self, stock_code: str) -> Optional[ChipDistribution]:
         """
         获取筹码分布数据

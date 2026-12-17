@@ -229,6 +229,7 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
         self.assertIsNotNone(quote)
         self.assertEqual(quote.code, "000001")
         self.assertEqual(quote.name, "平安银行")
+        self.assertEqual(quote.volume, 1000)
         tushare_module.get_realtime_quotes.assert_called_once_with("000001")
 
     @patch.dict(sys.modules, {"tushare": MagicMock()})

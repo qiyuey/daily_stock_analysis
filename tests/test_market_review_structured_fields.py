@@ -403,6 +403,8 @@ class TestPayloadStructuredFields:
             names += [f"国企改革{i}" for i in range(20)]
             changes += [-20 + i / 2 for i in range(20)]
         quotes = pd.DataFrame({"板块名称": names, "涨跌幅": changes})
+        # The unfiltered path tries THS before Eastmoney. Keep this fixture offline.
+        monkeypatch.setattr(ak, "stock_fund_flow_concept", lambda: pd.DataFrame())
         monkeypatch.setattr(ak, "stock_board_concept_name_em", lambda: quotes)
         monkeypatch.setattr("data_provider.akshare_fetcher._akshare_call_with_timeout", lambda method, **kwargs: method())
         monkeypatch.setattr(DataFetcherManager, "_concept_rankings_cache", {})

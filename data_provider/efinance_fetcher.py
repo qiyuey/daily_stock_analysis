@@ -651,10 +651,14 @@ class EfinanceFetcher(BaseFetcher):
                     ohlc_synthesized = True
 
         # Fill volume and amount if missing
+        volume_unavailable = False
         if 'volume' not in df.columns:
             df['volume'] = 0
+            volume_unavailable = True
+        amount_unavailable = False
         if 'amount' not in df.columns:
             df['amount'] = 0
+            amount_unavailable = True
 
         
         # 如果没有 code 列，手动添加
@@ -668,6 +672,10 @@ class EfinanceFetcher(BaseFetcher):
         df.attrs['price_adjustment'] = 'forward'
         if ohlc_synthesized:
             df.attrs['ohlc_synthesized'] = True
+        if volume_unavailable:
+            df.attrs['volume_unavailable'] = True
+        if amount_unavailable:
+            df.attrs['amount_unavailable'] = True
         
         return df
     
@@ -892,6 +900,9 @@ class EfinanceFetcher(BaseFetcher):
                 circuit_breaker.record_failure(source_key, "empty quote payload")
                 return None
             circuit_breaker.record_success(source_key)
+            volume = safe_int(data.get("f47"))
+            if volume is not None and exchange in {"SH", "SZ"}:
+                volume *= 100
             quote = UnifiedRealtimeQuote(
                 code=target.canonical_id,
                 name=str(data.get("f58") or entry.display_name or ""),
@@ -899,7 +910,7 @@ class EfinanceFetcher(BaseFetcher):
                 price=price,
                 change_pct=safe_float(data.get("f170")),
                 change_amount=safe_float(data.get("f169")),
-                volume=safe_int(data.get("f47")),
+                volume=volume,
                 amount=safe_float(data.get("f48")),
                 amplitude=safe_float(data.get("f171")),
                 high=safe_float(data.get("f44")),

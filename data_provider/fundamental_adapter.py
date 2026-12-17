@@ -8,6 +8,7 @@ endpoint candidates. It should never raise to caller; partial data is allowed.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
@@ -479,6 +480,16 @@ def _financial_abstract_row(df: pd.DataFrame) -> Optional[pd.Series]:
     return pd.Series(values)
 
 
+def _is_akshare_empty_payload_error(func_name: str, exc: BaseException) -> bool:
+    """Return True when AkShare raises an empty-DataFrame ValueError on a 200-OK empty payload."""
+    if func_name not in {"stock_individual_fund_flow", "stock_sector_fund_flow_rank"}:
+        return False
+    if isinstance(exc, json.JSONDecodeError) or not isinstance(exc, ValueError):
+        return False
+    message = str(exc)
+    return "Expected axis has 0 elements" in message or "No objects to concatenate" in message
+
+
 class AkshareFundamentalAdapter:
     """AkShare adapter for fundamentals, capital flow and dragon-tiger signals."""
 
@@ -515,6 +526,8 @@ class AkshareFundamentalAdapter:
                     if validator is None or validator(df):
                         return df, func_name, errors
             except Exception as exc:
+                if _is_akshare_empty_payload_error(func_name, exc):
+                    continue
                 errors.append(f"{func_name}:{type(exc).__name__}")
                 continue
         return None, None, errors
@@ -715,7 +728,7 @@ class AkshareFundamentalAdapter:
         Return stock + sector capital flow.
         """
         result: Dict[str, Any] = {
-            "status": "not_supported",
+            "status": "partial",
             "stock_flow": {},
             "sector_rankings": {"top": [], "bottom": []},
             "source_chain": [],
@@ -747,24 +760,34 @@ class AkshareFundamentalAdapter:
             ("stock_sector_fund_flow_rank", {}),
         ])
         result["errors"].extend(sector_errors)
+        # THS reports overall industry net flow in 100M CNY, not stock main orders.
+        # Only supplement the rankings and preserve the original provider errors.
+        if sector_df is None and sector_errors:
+            sector_df, sector_source, extra_errors = self._call_df_candidates([
+                ("stock_fund_flow_industry", {"symbol": "即时"}),
+            ])
+            result["errors"].extend(extra_errors)
         if sector_df is not None:
-            name_col = next((c for c in sector_df.columns if any(k in str(c) for k in ("板块", "行业", "名称", "name"))), None)
-            flow_col = "今日主力净流入-净额" if "今日主力净流入-净额" in sector_df else None
-            if name_col and flow_col:
-                work_df = sector_df[[name_col, flow_col]].copy()
-                work_df[flow_col] = pd.to_numeric(work_df[flow_col], errors="coerce")
-                work_df = work_df.loc[work_df[flow_col].between(-math.inf, math.inf, inclusive="neither")]
-                top_df = work_df.nlargest(top_n, flow_col)
-                bottom_df = work_df.nsmallest(top_n, flow_col)
+            is_ths = sector_source == "stock_fund_flow_industry"
+            name_col = "行业" if is_ths else next(
+                (c for c in sector_df.columns if any(k in str(c) for k in ("板块", "行业", "名称", "name"))), None
+            )
+            flow_col = "净额" if is_ths else "今日主力净流入-净额"
+            if name_col in sector_df and flow_col in sector_df:
+                names = sector_df[name_col].astype("string").str.strip()
+                amounts = pd.to_numeric(sector_df[flow_col], errors="coerce") * (1e8 if is_ths else 1)
+                rows = pd.DataFrame({"name": names, "net_inflow": amounts})
+                rows = rows.loc[names.notna() & names.ne("") & amounts.abs().lt(math.inf)]
                 result["sector_rankings"] = {
-                    "top": [{"name": _safe_str(r[name_col]), "net_inflow": float(r[flow_col])} for _, r in top_df.iterrows()],
-                    "bottom": [{"name": _safe_str(r[name_col]), "net_inflow": float(r[flow_col])} for _, r in bottom_df.iterrows()],
+                    "top": rows.nlargest(top_n, "net_inflow").to_dict("records"),
+                    "bottom": rows.nsmallest(top_n, "net_inflow").to_dict("records"),
                 }
+                if is_ths and not rows.empty:
+                    result["sector_rankings"]["source"] = "ths_industry_net"
                 result["source_chain"].append(f"capital_sector:{sector_source}")
 
-        if result["stock_flow"] or result["sector_rankings"]["top"] or result["sector_rankings"]["bottom"]:
-            result["status"] = "partial"
-        elif result["errors"]:
+        has_content = bool(result["stock_flow"] or result["sector_rankings"]["top"] or result["sector_rankings"]["bottom"])
+        if not has_content and result["errors"]:
             result["status"] = "failed"
         return result
 

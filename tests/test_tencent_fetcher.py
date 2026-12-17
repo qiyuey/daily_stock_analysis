@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -149,6 +149,57 @@ def test_tencent_market_stats_handles_lost_batch_without_publishing_low_coverage
     else:
         assert stats["coverage"]["received"] == stats["flat_count"] == 98
         assert stats["coverage"]["expected"] == 100
+
+
+@pytest.mark.parametrize("symbol, timestamp, amount, accepted", [
+    ("sh600941", "202612021500", "53760050", True),
+    ("sh600941", "202612021500", "0", True),
+    ("sh600941", "202612011500", "53760050", False),
+    ("sh600941", "202612021459", "53760050", False),
+    ("sh600941", "202612021500", "inf", False),
+    ("sh600519", "202612021500", "53760050", False),
+])
+def test_tencent_capital_flow_requires_matching_symbol_and_session_close(monkeypatch, symbol, timestamp, amount, accepted):
+    from data_provider.base import DataFetchError
+
+    monkeypatch.setattr("data_provider.tencent_fetcher.get_effective_trading_date", lambda _: date(2026, 12, 2))
+    reply = MagicMock()
+    reply.json.return_value = {"code": 0, "data": {"todayFundTrend": {
+        "stockCode": symbol, "minList": [{"time": timestamp, "MainNetInflow": amount}],
+    }}}
+    monkeypatch.setattr("data_provider.tencent_fetcher.requests.get", lambda *a, **kw: reply)
+    if accepted:
+        result = TencentFetcher().get_capital_flow("600941.SH")
+        assert result["stock_flow"]["date"] == "2026-12-02"
+        assert result["stock_flow"]["main_net_inflow"] == float(amount)
+        assert result["stock_flow"]["inflow_5d"] is None
+    else:
+        with pytest.raises(DataFetchError):
+            TencentFetcher().get_capital_flow("600941.SH")
+
+
+def test_tencent_capital_flow_reaches_manager_after_primary_failure(monkeypatch):
+    from data_provider.base import DataFetcherManager
+
+    monkeypatch.setattr("src.config.get_config", lambda: SimpleNamespace(
+        fundamental_fetch_timeout_seconds=2, fundamental_retry_max=1,
+    ))
+    monkeypatch.setattr("data_provider.tencent_fetcher.get_effective_trading_date", lambda _: date(2026, 12, 2))
+    reply = MagicMock()
+    reply.json.return_value = {"code": 0, "data": {"todayFundTrend": {
+        "stockCode": "sh600941", "minList": [{"time": "202612021500", "MainNetInflow": "-20"}],
+    }}}
+    monkeypatch.setattr("data_provider.tencent_fetcher.requests.get", lambda *a, **kw: reply)
+    manager = DataFetcherManager(fetchers=[TencentFetcher()])
+    monkeypatch.setattr(manager._fundamental_adapter, "get_capital_flow", lambda _: {
+        "status": "failed", "errors": ["primary disconnected"],
+    })
+    result = manager.get_capital_flow_context("600941.SH")
+    assert result["status"] == "ok"
+    assert result["data"]["stock_flow"]["main_net_inflow"] == -20
+    assert result["data"]["stock_flow"]["source"] == "tencent"
+    assert result["source_chain"][0]["provider"] == "tencent:capital_flow"
+    assert result["errors"] == ["primary disconnected"]
 
 
 def _read_priority_from_fresh_process(value: str | None) -> int:
@@ -630,3 +681,15 @@ def test_tencent_fetcher_does_not_multiply_star_market_volume() -> None:
     # volume * close / amount should be ~1 when units are consistent.
     ratio = float(df.iloc[1]["volume"]) * float(df.iloc[1]["close"]) / float(df.iloc[1]["amount"])
     assert 0.99 < ratio < 1.01
+
+
+def test_single_bse_snapshot_does_not_become_multiweek_history(monkeypatch):
+    from data_provider.base import DataFetchError
+
+    response = MagicMock()
+    response.json.return_value = {"data": {"bj920000": {"day": [
+        ["2026-12-17", "9.77", "9.65", "9.83", "9.61", "2740"],
+    ]}}}
+    monkeypatch.setattr("data_provider.tencent_fetcher.requests.get", lambda *a, **kw: response)
+    with pytest.raises(DataFetchError, match="snapshot"):
+        TencentFetcher().get_daily_data("920000", "2026-10-15", "2026-12-17")

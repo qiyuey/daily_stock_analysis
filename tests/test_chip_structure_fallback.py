@@ -164,6 +164,17 @@ class TestFillChipStructureIfNeeded(unittest.TestCase):
         self.assertEqual(cs["concentration"], "11.00%")
         self.assertEqual(cs["chip_health"], "健康")
 
+    def test_estimate_label_survives_repeated_fill(self):
+        for lang, label in [("zh", "新浪换手率估算"), ("en", "Sina turnover estimate")]:
+            result = self._make_result()
+            result.report_language = lang
+            chip = self._make_chip()
+            chip.source = "sina_turnover_estimate"
+            fill_chip_structure_if_needed(result, chip)
+            fill_chip_structure_if_needed(result, chip)
+            cs = result.dashboard["data_perspective"]["chip_structure"]
+            self.assertEqual(cs["chip_health"].count(label), 1)
+
     def test_merge_fill_partial_placeholder(self) -> None:
         result = self._make_result(
             dashboard={

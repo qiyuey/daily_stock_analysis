@@ -36,6 +36,7 @@ from .base import BaseFetcher, DataFetchError, STANDARD_COLUMNS, _is_hk_market, 
 from .realtime_types import UnifiedRealtimeQuote, RealtimeSource
 from .us_index_mapping import get_us_index_yf_symbol, get_us_stock_yf_symbol, is_us_stock_code
 from .yfinance_fundamental_adapter import _safe_float
+from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 from src.services.market_symbol_utils import get_suffix_market, is_suffix_market_symbol
 
 # 可选导入本地股票映射补丁，若缺失则使用空字典兜底
@@ -183,9 +184,11 @@ class YfinanceFetcher(BaseFetcher):
             return f"{base}.BJ"
 
         # A股：根据代码前缀判断市场
-        if code.startswith(('600', '601', '603', '688')):
+        # Shanghai: 600/601/603/605 main board, 688 STAR Market, 689 STAR CDRs
+        # Shenzhen: 000/001/002/003 main board, 300/301 ChiNext
+        if code.startswith(('600', '601', '603', '605', '688', '689')):
             return f"{code}.SS"
-        elif code.startswith(('000', '002', '300')):
+        elif code.startswith(('000', '001', '002', '003', '300', '301')):
             return f"{code}.SZ"
         else:
             logger.warning(f"Cannot determine market for stock {code}, defaulting to SZ")
@@ -269,6 +272,10 @@ class YfinanceFetcher(BaseFetcher):
 
             df = self._clamp_to_end_date(df, end_date)
 
+            if (len(df) == 1 and yf_code.endswith((".SS", ".SZ"))
+                    and parse_analysis_target(yf_code).asset_type == ParseStatus.INDEX
+                    and (pd.Timestamp(end_date) - pd.Timestamp(start_date)).days >= 14):
+                raise DataFetchError("Yahoo returned only an index snapshot for a multi-week request")
             if df.empty:
                 raise DataFetchError(f"Yahoo Finance 未查询到 {stock_code} 的数据")
 
@@ -329,17 +336,37 @@ class YfinanceFetcher(BaseFetcher):
                         df = df.rename(columns={index_col: 'date'})
                         df['date'] = parsed_dates
 
+        if 'date' in df.columns:
+            df = df.sort_values('date', ascending=True).reset_index(drop=True)
+
+        if self._convert_stock_code(stock_code).endswith((".SS", ".SZ", ".BJ")) and {"open", "close", "low", "high"}.issubset(df.columns):
+            bounds = df[["open", "close", "low", "high"]].apply(pd.to_numeric, errors="coerce")
+            if ((bounds[["open", "close"]].min(axis=1) < bounds["low"] - 1e-6)
+                    | (bounds[["open", "close"]].max(axis=1) > bounds["high"] + 1e-6)).any():
+                raise DataFetchError("Yahoo OHLC outside the reported price range")
+
         # 计算涨跌幅（因为 yfinance 不直接提供）
+        from .base import derive_pct_chg_with_missing_dates
+
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if 'close' in df.columns:
-            df['pct_chg'] = df['close'].pct_change() * 100
-            df['pct_chg'] = df['pct_chg'].fillna(0).round(2)
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                df.get('date'),
+                df['close'],
+            )
+            df['pct_chg'] = raw_pct_chg.fillna(0).round(2)
 
         # 计算成交额（yfinance 不提供，使用估算值）
         # 成交额 ≈ 成交量 * 平均价格
-        if 'volume' in df.columns and 'close' in df.columns:
+        volume_unavailable = 'volume' not in df.columns
+        if volume_unavailable:
+            df['volume'] = 0
+        amount_unavailable = False
+        if not volume_unavailable and 'close' in df.columns:
             df['amount'] = df['volume'] * df['close']
         else:
             df['amount'] = 0
+            amount_unavailable = True
 
         # 添加股票代码列
         df['code'] = stock_code
@@ -348,6 +375,20 @@ class YfinanceFetcher(BaseFetcher):
         keep_cols = ['code'] + STANDARD_COLUMNS
         existing_cols = [col for col in keep_cols if col in df.columns]
         df = df[existing_cols]
+        if pct_chg_missing_dates:
+            df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
+        if volume_unavailable:
+            df.attrs['volume_unavailable'] = True
+        elif 'date' in df.columns:
+            # yfinance fills missing volume with zero. The SDK no longer tells us
+            # which zeros were measured, so neither volume nor turnover is known.
+            uncertain = pd.to_numeric(df['volume'], errors='coerce').fillna(0).eq(0)
+            if uncertain.any():
+                missing = frozenset(pd.to_datetime(df.loc[uncertain, 'date']).dt.strftime('%Y-%m-%d'))
+                df.attrs['volume_missing_dates'] = missing
+                df.attrs['amount_missing_dates'] = missing
+        if amount_unavailable:
+            df.attrs['amount_unavailable'] = True
 
         return df
 

@@ -10,7 +10,9 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -22,6 +24,7 @@ except ImportError:
 
 from data_provider import akshare_fetcher as akshare_fetcher_module
 from data_provider.akshare_fetcher import AkshareFetcher
+from data_provider.realtime_types import RealtimeSource
 
 
 class _DummyCircuitBreaker:
@@ -65,7 +68,8 @@ def _make_spot_df():
     """Simulate stock_hk_spot() return value (sina source)."""
     return pd.DataFrame([{
         '代码': '00700',
-        '名称': '腾讯控股',
+        '中文名称': '腾讯控股',
+        '日期时间': datetime.now(ZoneInfo("Asia/Hong_Kong")).strftime("%Y/%m/%d %H:%M:%S"),
         '最新价': 368.0,
         '涨跌额': 3.5,
         '涨跌幅': 0.96,
@@ -176,7 +180,32 @@ class TestHKRealtimeFallback(unittest.TestCase):
         self.assertIsNotNone(quote)
         self.assertEqual(quote.name, "腾讯控股")
         self.assertAlmostEqual(quote.price, 368.0)
+        self.assertEqual(quote.source, RealtimeSource.AKSHARE_SINA)
+        self.assertEqual(quote.fallback_from, "akshare_em")
+        raw_timestamp = ak_mock.stock_hk_spot.return_value.iloc[0]["日期时间"]
+        self.assertEqual(quote.provider_timestamp, raw_timestamp.replace("/", "-").replace(" ", "T") + "+08:00")
         ak_mock.stock_hk_spot.assert_called_once()
+
+    def test_sina_fallback_rejects_unverified_or_out_of_window_quotes(self):
+        now = datetime(2026, 12, 8, 13, 38, 52, tzinfo=ZoneInfo("Asia/Hong_Kong"))
+        for timestamp in (None, "invalid", "2026/12/08 13:28:51", "2026/12/08 13:38:53"):
+            with self.subTest(timestamp=timestamp):
+                ak = MagicMock()
+                ak.stock_hk_spot_em.side_effect = ConnectionError("EastMoney unavailable")
+                rows = _make_spot_df().drop(columns="日期时间")
+                if timestamp is not None:
+                    rows["日期时间"] = timestamp
+                ak.stock_hk_spot.return_value = rows
+                breaker = _DummyCircuitBreaker()
+                with (
+                    patch.dict(sys.modules, {"akshare": ak}),
+                    patch("data_provider.akshare_fetcher.time.time", return_value=now.timestamp()),
+                    patch("data_provider.akshare_fetcher.get_realtime_circuit_breaker", return_value=breaker),
+                    patch("data_provider.akshare_fetcher.get_config") as config,
+                ):
+                    config.return_value.realtime_cache_ttl = 600
+                    self.assertIsNone(self.fetcher._get_hk_realtime_quote("HK00700"))
+                self.assertIn("akshare_hk_sina", breaker.successes)
 
     @patch("data_provider.akshare_fetcher.get_realtime_circuit_breaker")
     def test_parallel_em_failure_reuses_negative_cache_before_fallback(self, mock_cb):

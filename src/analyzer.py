@@ -17,11 +17,12 @@ import logging
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, Iterator, List, Tuple, Callable, Union
 
 from json_repair import repair_json
 
+from data_provider.base import _is_etf_code
 from src.llm.transport import (
     NativeConfigError,
     create_router,
@@ -117,6 +118,7 @@ from src.schemas.decision_action import build_action_fields, normalize_decision_
 from src.schemas.decision_scale import (
     CANONICAL_DECISION_SCALE_PROMPT_EN,
     CANONICAL_DECISION_SCALE_PROMPT_ZH,
+    extract_decision_guardrail_reason,
     score_band_metadata,
 )
 from src.schemas.report_schema import AnalysisReportSchema
@@ -681,6 +683,14 @@ _CAPITAL_FLOW_UNAVAILABLE_STATUS = {
     "missing",
 }
 
+_UNCOVERED_CAPITAL_FLOW_MARKETS = {
+    "us",
+    "jp",
+    "kr",
+    "tw",
+    "au",
+}
+
 
 def _is_meaningful_text(value: Any) -> bool:
     text = str(value).strip() if value is not None else ""
@@ -1151,6 +1161,13 @@ def fill_chip_structure_if_needed(result: "AnalysisResult", chip_data: Any) -> N
         for k in _CHIP_KEYS:
             if _is_value_placeholder(merged.get(k)):
                 merged[k] = filled[k]
+        source = chip_data.get("source") if isinstance(chip_data, dict) else getattr(chip_data, "source", None)
+        if source == "sina_turnover_estimate":
+            label = {"en": "Sina turnover estimate", "ko": "시나 회전율 추정치"}.get(
+                normalize_report_language(getattr(result, "report_language", "zh")), "新浪换手率估算",
+            )
+            if label not in str(merged.get("chip_health")):
+                merged["chip_health"] = f"{merged['chip_health']} ({label})"
         if merged != cs:
             dp["chip_structure"] = merged
             logger.info("[chip_structure] Filled placeholder chip fields from data source (Issue #589)")
@@ -1515,11 +1532,13 @@ def stabilize_decision_with_structure(
         flow_bias, flow_reason = _capital_flow_bias_with_status(fundamental_context)
         if flow_bias == "unavailable":
             if isinstance(fundamental_context, dict) and "capital_flow" in fundamental_context:
-                # Other markets can also use not_supported when a data source is absent.
-                us_flow_unsupported = flow_reason == "not_supported" and (
-                    fundamental_context.get("market") == "us" or detect_market(result.code) == "us"
+                # Only markets/assets without any capital-flow provider skip this guard.
+                flow_not_covered = flow_reason == "not_supported" and (
+                    fundamental_context.get("market") in _UNCOVERED_CAPITAL_FLOW_MARKETS
+                    or detect_market(result.code) in _UNCOVERED_CAPITAL_FLOW_MARKETS
+                    or _is_etf_code(result.code or "")
                 )
-                if not us_flow_unsupported and (decision_type == "buy" or advice_decision_type == "buy"):
+                if not flow_not_covered and (decision_type == "buy" or advice_decision_type == "buy"):
                     _downgrade_buy_without_capital_flow(
                         result,
                         language,
@@ -1536,7 +1555,8 @@ def stabilize_decision_with_structure(
                         support=support,
                         resistance=resistance,
                         flow_status=flow_reason,
-                        record_reason=not us_flow_unsupported,
+                        record_reason=not flow_not_covered,
+                        instrument_unsupported=flow_not_covered,
                     )
             return
 
@@ -1790,10 +1810,19 @@ def _capital_flow_bias_with_status(
     return "neutral", "neutral"
 
 
-def _capital_flow_status_for_stability(reason: str, language: str) -> str:
+def _capital_flow_status_for_stability(
+    reason: str,
+    language: str,
+    *,
+    instrument_unsupported: bool = False,
+) -> str:
     normalized = str(reason or "").strip().lower()
     if normalized == "not_supported":
-        return "市场资金流服务暂不支持" if language == "zh" else "Capital flow source unsupported"
+        if instrument_unsupported:
+            return "当前标的暂不支持资金流" if language == "zh" else "Capital flow unsupported for this instrument"
+        return "市场或当前源暂不支持资金流" if language == "zh" else "Capital flow source unsupported"
+    if normalized == "failed":
+        return "资金流取数失败" if language == "zh" else "Capital flow fetch failed"
     if "empty_stock_flow" in normalized or "missing" in normalized:
         return "资金流数据缺失" if language == "zh" else "capital flow data unavailable"
     return "资金流数据不可用" if language == "zh" else "capital flow unavailable"
@@ -1808,12 +1837,17 @@ def _set_decision_stability_unavailable(
     resistance: Optional[float],
     flow_status: str,
     record_reason: bool = True,
+    instrument_unsupported: bool = False,
 ) -> None:
     dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
     result.dashboard = dashboard
     stability = {
         "applied": False,
-        "capital_flow_status": _capital_flow_status_for_stability(flow_status, language),
+        "capital_flow_status": _capital_flow_status_for_stability(
+            flow_status,
+            language,
+            instrument_unsupported=instrument_unsupported,
+        ),
         "current_price": current_price,
         "support": support,
         "resistance": resistance,
@@ -2234,10 +2268,22 @@ class AnalysisResult:
     # ========== 基本面上下文（仅运行时，用于通知拼装；不持久化到 to_dict）==========
     fundamental_context: Optional[Dict[str, Any]] = None
     market_structure_context: Optional[Dict[str, Any]] = None
+    # ========== 近期已确认 K 线形态证据（确定性引擎产出，不从模型输出反填）==========
+    candlestick_patterns: List[Dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
-        return {
+        from src.services.candlestick_evidence import (
+            normalize_candlestick_patterns,
+            sanitize_candlestick_payload,
+        )
+
+        safe_dashboard = self.dashboard
+        if isinstance(self.dashboard, dict):
+            cleaned_dash = sanitize_candlestick_payload({"dashboard": self.dashboard})
+            safe_dashboard = cleaned_dash.get("dashboard", self.dashboard)
+
+        payload = {
             'code': self.code,
             'name': self.name,
             'sentiment_score': self.sentiment_score,
@@ -2248,7 +2294,7 @@ class AnalysisResult:
             'report_language': self.report_language,
             'action': self.action,
             'action_label': self.action_label,
-            'dashboard': self.dashboard,  # 决策仪表盘数据
+            'dashboard': safe_dashboard,  # 决策仪表盘数据
             'trend_analysis': self.trend_analysis,
             'short_term_outlook': self.short_term_outlook,
             'medium_term_outlook': self.medium_term_outlook,
@@ -2278,6 +2324,10 @@ class AnalysisResult:
             'model_used': self.model_used,
             'market_structure_context': self.market_structure_context,
         }
+        normalized_patterns = normalize_candlestick_patterns(self.candlestick_patterns)
+        if normalized_patterns:
+            payload['candlestick_patterns'] = normalized_patterns
+        return payload
 
     def get_core_conclusion(self) -> str:
         """获取核心结论（一句话）"""
@@ -2376,7 +2426,15 @@ def populate_decision_action_fields(
         report_type=report_type,
         report_language=getattr(result, "report_language", "zh"),
         sentiment_score=getattr(result, "sentiment_score", None),
-        guardrail_reason=getattr(result, "guardrail_reason", None),
+        guardrail_reason=extract_decision_guardrail_reason(
+            {
+                "guardrail_reason": getattr(result, "guardrail_reason", None),
+                "downgrade_reason": getattr(result, "downgrade_reason", None),
+                "decision_score_guardrail_reason": getattr(result, "decision_score_guardrail_reason", None),
+                "dashboard": getattr(result, "dashboard", None),
+                "metadata": getattr(result, "metadata", None),
+            }
+        ),
         align_with_score=align_with_score,
     )
     result.action = fields["action"]
@@ -5351,6 +5409,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         if has_capital_flow:
             top_sectors = sector_flow.get("top", []) if isinstance(sector_flow, dict) else []
             bottom_sectors = sector_flow.get("bottom", []) if isinstance(sector_flow, dict) else []
+            if isinstance(sector_flow, dict) and sector_flow.get("source") == "ths_industry_net":
+                prompt += ("\nSector rankings use THS total industry net flows.\n" if english
+                           else "\n板块排名采用同花顺行业资金净额，口径为全行业资金。\n")
             sector_separator = ", " if english else "、"
             top_sector_text = sector_separator.join(
                 str(item.get("name", "")).strip()
@@ -5438,6 +5499,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 """
 
         # 添加筹码分布数据
+        if (context.get("chip") or {}).get("source") == "sina_turnover_estimate":
+            prompt += ("\nLabel the following costs as estimates from Sina daily turnover.\n" if english
+                       else "\n以下筹码成本来自新浪日线换手率估算，引用时须注明估算。\n")
         if 'chip' in context and english:
             chip = context['chip']
             profit_ratio = chip.get('profit_ratio', 0)
@@ -5607,6 +5671,14 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             )
             if quant_section:
                 prompt += quant_section
+            from src.services.candlestick_evidence import format_candlestick_prompt_section
+
+            pattern_section = format_candlestick_prompt_section(
+                trend.get('candlestick_patterns'),
+                report_language=report_language,
+            )
+            if pattern_section:
+                prompt += pattern_section
         
         # 添加昨日对比数据
         if 'yesterday' in context:

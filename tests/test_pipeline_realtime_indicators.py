@@ -1001,9 +1001,13 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
                     manager = DataFetcherManager(fetchers=[AkshareFetcher()])
                     quote = manager.get_realtime_quote("HK00700")
 
-                self.assertIsNotNone(quote)
                 ak.stock_hk_spot_em.assert_not_called()
                 self.assertEqual(ak.stock_hk_spot.call_count, int(route == "sina_fallback"))
+                if route == "sina_fallback":
+                    self.assertIsNone(quote)
+                    continue
+
+                self.assertIsNotNone(quote)
                 self.assertEqual(quote.fetched_at, now.isoformat())
                 for field in ("provider_timestamp", "pre_close", "open_price", "high", "low"):
                     self.assertIsNone(getattr(quote, field))

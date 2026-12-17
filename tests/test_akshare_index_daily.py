@@ -62,6 +62,7 @@ def test_akshare_recognized_index_uses_index_daily_api_and_standard_columns() ->
     assert set(STANDARD_COLUMNS).issubset(df.columns)
     assert set(["code", "ma5", "ma10", "ma20"]).issubset(df.columns)
     assert df["code"].tolist() == ["sh000016", "sh000016"]
+    assert df.volume.tolist() == [100000, 110000]
     assert df["pct_chg"].round(2).tolist() == [0.0, 0.99]
 
 
@@ -306,3 +307,26 @@ def test_akshare_index_name_uses_first_non_blank_duplicate() -> None:
         name = fetcher.get_stock_name("sh000016")
 
     assert name == "上证50"
+
+
+@pytest.mark.parametrize("code,hk", [("sh000300", False), ("hk00700", True)])
+def test_sina_fallback_filters_full_history_and_preserves_market(code, hk):
+    primary = MagicMock(side_effect=ConnectionError("disconnected"))
+    backup = MagicMock(return_value=pd.DataFrame({
+        "date": ["2026-08-24", "2026-08-21", "2026-08-20", "2026-08-19"],
+        "open": [10] * 4, "close": [10, 11, 10, 10], "high": [11] * 4, "low": [9] * 4,
+        "volume": [123] * 4, "amount": [1230] * 4,
+    }))
+    ak = SimpleNamespace(stock_hk_hist=primary, stock_zh_index_daily_em=primary,
+                         stock_hk_daily=backup, stock_zh_index_daily=backup)
+    with patch.dict(sys.modules, {"akshare": ak}), patch(
+        "data_provider.akshare_fetcher._akshare_call_with_timeout", side_effect=_call_akshare_inline,
+    ):
+        df = _make_fetcher().get_daily_data(code, "2026-08-20", "2026-08-21")
+    assert df.date.dt.strftime("%Y-%m-%d").tolist() == ["2026-08-20", "2026-08-21"]
+    assert df.pct_chg.iloc[-1] == pytest.approx(10)
+    assert df.volume.tolist() == [123, 123]
+    if hk:
+        backup.assert_called_once_with(symbol="00700", adjust="qfq")
+    else:
+        backup.assert_called_once_with(symbol=code)

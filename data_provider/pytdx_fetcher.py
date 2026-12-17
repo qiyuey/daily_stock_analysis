@@ -280,13 +280,24 @@ class PytdxFetcher(BaseFetcher):
         last_transient_error: Optional[Exception] = None
         
         try:
-            # 尝试连接服务器（自动选择最优）
+            # Share the old single-host timeout across one pass. Continue at
+            # the next server on retry, even if an earlier host consumed the budget.
+            deadline = time.monotonic() + 5.0
+            first_host = self._current_host_idx
             for i in range(len(self._hosts)):
-                host_idx = (self._current_host_idx + i) % len(self._hosts)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    last_transient_error = TimeoutError("Pytdx host selection timed out")
+                    break
+                host_idx = (first_host + i) % len(self._hosts)
+                self._current_host_idx = (host_idx + 1) % len(self._hosts)
                 host, port = self._hosts[host_idx]
                 
                 try:
-                    if api.connect(host, port, time_out=5):
+                    if api.connect(host, port, time_out=remaining / (len(self._hosts) - i)):
+                        # pytdx reuses the connect timeout for all later socket reads.
+                        if getattr(api, "client", None) is not None:
+                            api.client.settimeout(5.0)
                         connected = True
                         self._current_host_idx = host_idx
                         logger.debug(f"Pytdx connected successfully: {host}:{port}")
@@ -296,8 +307,17 @@ class PytdxFetcher(BaseFetcher):
                     transient = _unwrap_transient_network_error(e)
                     if transient is not None:
                         last_transient_error = transient
-                    continue
-            
+                finally:
+                    # connect() replaces client on every attempt. disconnect()
+                    # cannot shut down an unconnected socket, so close it first.
+                    client = getattr(api, "client", None)
+                    if not connected and isinstance(client, socket.socket):
+                        try:
+                            client.close()
+                        except OSError as exc:
+                            logger.debug("Pytdx socket close failed: %s", exc)
+                        api.client = None
+
             if not connected:
                 if defer_cooldown_on_transient and last_transient_error is not None:
                     detail = str(last_transient_error).strip()
@@ -504,8 +524,15 @@ class PytdxFetcher(BaseFetcher):
                 df[col] = pd.to_numeric(df[col], errors='coerce')
         
         # 计算涨跌幅（pytdx 不返回涨跌幅，需要自己计算）
+        from .base import derive_pct_chg_with_missing_dates
+
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if 'pct_chg' not in df.columns and 'close' in df.columns:
-            df['pct_chg'] = (df['close'].pct_change() * 100).fillna(0.0).round(2)
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                df.get('date'),
+                df['close'],
+            )
+            df['pct_chg'] = raw_pct_chg.fillna(0.0).round(2)
         
         # 添加股票代码列
         df['code'] = stock_code
@@ -515,6 +542,8 @@ class PytdxFetcher(BaseFetcher):
         existing_cols = [col for col in keep_cols if col in df.columns]
         df = df[existing_cols]
         df.attrs['price_adjustment'] = 'unadjusted'
+        if pct_chg_missing_dates:
+            df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
         
         return df
     
